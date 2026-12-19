@@ -1,0 +1,10 @@
+{
+  "name": "med-compat-fixtures",
+  "private": true,
+  "description": "Installs the published 1.2.1 release (and the two plugins the migration scripts migrate from) for the compatibility suite (test/compat). Never shipped; installed with --ignore-scripts.",
+  "dependencies": {
+    "med-v1": "npm:mongoose-encryption-decryption@1.2.1",
+    "mongoose-encryption": "3.0.0",
+    "mongoose-field-encryption": "7.0.1"
+  }
+}

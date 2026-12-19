@@ -1,0 +1,62 @@
+{
+  "generatedWith": {
+    "v1": "1.2.1",
+    "v2": "2.0.0"
+  },
+  "passphrase": "golden-fixture-passphrase-not-a-secret",
+  "key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+  "v1": [
+    {
+      "plaintext": "user@example.com",
+      "stored": "d5631ec87609897603d0f98ae3249bdb@0ab7271516c77acbcbf5f200a142c968150ea41205f260de41ccfa16825fce1b"
+    },
+    {
+      "plaintext": "",
+      "stored": "4b550f1253fe0b5005bbb117be8438ca@baf5ad02fd0fe4e14640f82e63a32710"
+    },
+    {
+      "plaintext": "ünïcødé ✓ 日本語",
+      "stored": "1226af8030b5dae357de7769521aba08@553366c50f824caa7c9e63d631ca87132739434f2b2b3152e319cccdeb362076"
+    },
+    {
+      "plaintext": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "stored": "e027c6c22ff4d9c84d714946730f89d4@2ff34e4d6c2fc25ff012fdcf492af47fce679d7e33cd16de29154f83f877035093dee52f2a7a59aa3d44a8caec518aa6b786ab1b922193ae8af81571b12e55daf0f698b7793b0af176c9f401b2eefe235cca3a68291461706f75bffa29f265a8cb03e7e1ca4aa084430dce10cb10db6fcd9719a13e0f3c97c6e30d7e854d742889d943191c99cfcd1ad9a5cf5b741ac8616d1b2af69523f5a15d8733ce456fa86ca08483053f1c45e60f3a2c6658d960c9bec429486d41fcf52e4efdd3bdeedd1fb461e4669c899cebb286d8019bac768d566126244db0df01f86d4d9ec1ecf87a09cb7254afe7f7cdb81be76a033e6b9327eb445fa965e39aa88dd23e73d5579695a5b27abdc6e1923a42f8bec2b75481b284f6aa8cc9b622acb0ff578ece7fcd8b567b5dd62e0fadec758c4cfe98fc2ade35e7135503df56a081749f6d7faee90dea663c9fba1ebee2ef15fd392d5c395c6b3312df442b8a474f0d019d509d41372e5b5aa48c76d8a0c3f659ffa5dd40a6196247c3eec2fcdaa1a0d4caab412f42558b50f5318ebfa27830f3b0758b7c2333e923c758fd195cc3c84deff157a99e18abe7bbb4474a1dad5e501571c3551bc26e2be7c8d5bed1eb8677cb0aa7a933fbc397611092eed22841c95043c4ea37c4ba62ef721859a5ab08aea943a813aec041c07f1e2fbb519acfbd18b262d620c6bdec179edd6de1d1cb50d8d773c5ce51d7abf2bef1c36008579fd15f85590f3d47e75842eba44f688cc35892d1a77fcd978c31216fd837cec02b3973ffe675a40166a192d12e071f562c3bddc0ed27ebf51492cafbd79d8b14fd86ff16eb2aa9733bab4f4f5223b0e1c9a26dcc12fba71e452bfa14e8cbfcfa73d78a12d0676ea0ba171f5051b2b4f6cae84b0ddb1f0e839b30a64d8b69c9f9d5020a2bc15fcf9a46c63627f0ee773ef11102b67c8913baa85cbf0aa9e6bc50ce6638d69dcb68ce8d20f74cfb3d5811832369a901a9e6463ed45b646042e44c2be4bfad67bd84730ea5b9679c23f48408260b3319b560163667586e21ff870d1f877cd7ccc15346cfd9d62c7faa37dc45454f973360e1e52215ac9db8b1d6099c3dbf5504a0f97bd52f2fb0039313d07206141e5bc2e86351c45155cb2c2776f34569198c75dea5fbe746c6fa9181f72c03840d8f0eaf7452a6b74807c1448317ed6083f67f2082782b37792f595f8b86b91d6c5daa1ab7bb0b8376c4accb23e51499df076133cd2af54559f7bb9089ccf61d3efbc4d64416fdaf29873d5792abdbd371d477ae4a48d77182a7967c9ab48708432be30d100092706af41aee41b6f157b8581d3f496651a7eff7ade0c63213084f85142834ee39455de4954bfacd8a57bdbc2b8393c5f3946c3f39c517239fd5c6d590dc89e416908de7e63a1bc3b74584"
+    },
+    {
+      "plaintext": "0123456789abcdef",
+      "stored": "7193b222d7895ed9a90097cb5531bd6e@22143c1a6dc45fd73ef53cc2cc1d3365374b1f9b74f7b954608c4aa9097a4dec"
+    }
+  ],
+  "v2": [
+    {
+      "type": "string",
+      "value": "user@example.com",
+      "path": "field",
+      "stored": "med2.g1.CJogMzo0a551U76IsyiOSYAaGYeu16lBEj8YOAnpFS222XMRLtIUR4uMemJs"
+    },
+    {
+      "type": "number",
+      "value": 42.5,
+      "path": "field",
+      "stored": "med2.g1.7IE60nu5whaXWys4WUZSx480nJsDkFLkEgaghbvfVZTQ"
+    },
+    {
+      "type": "boolean",
+      "value": true,
+      "path": "field",
+      "stored": "med2.g1.A5xyVSW-RPPiHP6Bk5A3iKSuX-SqSDd9tG6TdK1A"
+    },
+    {
+      "type": "date",
+      "value": "2026-12-18T00:00:00.000Z",
+      "path": "field",
+      "stored": "med2.g1.9yiijOQP9WrlUU8lbUXlSRYc7kKKZQodBNzsnCbJWXiC7HEdg2IB2AGN"
+    },
+    {
+      "type": "buffer",
+      "value": "AQIDBA==",
+      "path": "field",
+      "stored": "med2.g1.BDXNl2ebETGooEMQx2Nt5PJNldjiwwpvEWfl2BYaaRAc"
+    }
+  ]
+}

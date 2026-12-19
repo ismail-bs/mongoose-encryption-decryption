@@ -35,3 +35,17 @@ lerna-debug.log*
 !.vscode/extensions.json
 .env
 .test.env
+# Packed tarballs
+*.tgz
+/compat/node_modules
+/compat/package-lock.json
+/docs/api
+/.examples-check
+
+
+# Instructions and settings for Claude Code sessions: local only
+CLAUDE.md
+.claude/
+
+# Raw benchmark and test-run results: kept privately, outside the repo
+bench/results/
