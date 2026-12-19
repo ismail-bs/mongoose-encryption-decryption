@@ -4,5 +4,7 @@
   "initialVersions": {
     "mongoose-encryption-decryption": "1.2.1"
   },
-  "changesets": []
+  "changesets": [
+    "v2-rewrite"
+  ]
 }
