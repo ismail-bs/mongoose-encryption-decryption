@@ -77,3 +77,9 @@ sources are application code: resolve keys before `schema.plugin()`
 Conventional commits (`feat:`, `fix:`, `docs:`, `chore:`, `test:`), small
 and each passing build, lint and tests. Add a changeset for user-facing
 changes (`npx changeset`). Fill in the PR template checklist.
+
+CI on a pull request tests the edges of the support range: every Mongoose
+line on the oldest and the newest Node.js, and the oldest and newest MongoDB
+(18 checks). Pushes to `main` and release branches, a weekly run and a manual
+run ("Run workflow" on the `ci` workflow) test every combination (41 checks),
+so nothing is released without the full matrix.

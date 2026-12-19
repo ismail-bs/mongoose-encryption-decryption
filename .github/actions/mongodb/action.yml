@@ -11,9 +11,19 @@ runs:
       env:
         MONGO_VERSION: ${{ inputs.version }}
       run: |
+        # Docker Hub sometimes answers 5xx for a moment (502 Bad Gateway seen
+        # in CI): pull first, with up to 5 tries and a growing wait, so one
+        # registry hiccup does not fail the job before any test runs.
+        for attempt in 1 2 3 4 5; do
+          if docker pull --quiet "mongo:${MONGO_VERSION}"; then break; fi
+          if [ "$attempt" = 5 ]; then echo "Could not pull mongo:${MONGO_VERSION}"; exit 1; fi
+          wait=$((5 * 2 ** (attempt - 1)))
+          echo "Pull failed (attempt ${attempt}); retrying in ${wait}s"
+          sleep "$wait"
+        done
         docker run -d --name mongodb -p 27017:27017 --tmpfs /data/db --tmpfs /data/configdb \
           "mongo:${MONGO_VERSION}" --replSet rs0 --bind_ip_all
-        for i in $(seq 1 60); do
+        for _ in $(seq 1 60); do
           if docker exec mongodb mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; quit(db.hello().isWritablePrimary ? 0 : 1)" >/dev/null 2>&1; then
             echo "MongoDB ${MONGO_VERSION} is primary"; exit 0
           fi

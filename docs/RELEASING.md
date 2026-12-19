@@ -162,8 +162,10 @@ None of this is done by the repository; do it once.
 1. Settings → Environments → New environment `npm-publish` → Required
    reviewers: yourself; Deployment branches: `main` and `release/*` only.
 2. Settings → Rules → Rulesets (or Branches) for `main`: require a pull
-   request, require status checks (`ci / Lint, types, docs, package`, the
-   `test` matrix, `compat`), block force pushes and deletions; optionally
+   request, require status checks that run on every pull request
+   (`ci / Lint, types, docs, package`, `ci / Plan the test matrix`, the
+   `compat` jobs, `CodeQL`; not single `test` matrix jobs, since pull requests
+   run only part of the matrix), block force pushes and deletions; optionally
    require linear history and signed commits.
 3. Settings → Code security: enable secret scanning, push protection,
    Dependabot alerts and security updates, private vulnerability reporting,
