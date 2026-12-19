@@ -23,7 +23,9 @@ jobs:
           node-version: 24
           cache: yarn
       - run: yarn install --frozen-lockfile --ignore-scripts
-      - uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
+      # v1, not v2: changesets/action v2 needs Changesets CLI v3, and this
+      # project uses CLI v2 (@changesets/cli ^2). Dependabot opens no major updates.
+      - uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
           version: npx changeset version
           title: 'chore: version packages'
