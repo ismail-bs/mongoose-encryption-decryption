@@ -2,15 +2,23 @@
 
 The release and rollback runbook. Only the maintainer publishes. Nothing in
 this repository publishes automatically, and no npm token exists anywhere:
-the `release` workflow publishes with npm **trusted publishing** (OIDC) after
-a manual approval of the `npm-publish` environment.
+the `release` workflow uses npm **trusted publishing** (OIDC) and needs two
+approvals by the maintainer: the `npm-publish` environment on GitHub, then
+the staged version on npmjs.com (with 2FA). A taken-over GitHub account alone
+cannot publish.
 
 Facts below about npm and GitHub were checked on 2026-12-18 against
 <https://docs.npmjs.com/trusted-publishers>,
 <https://docs.npmjs.com/generating-provenance-statements> and the GitHub
 Actions docs. Trusted publishing needs npm CLI ≥ 11.5.1, Node.js ≥ 22.14,
 `id-token: write`, and a GitHub-hosted runner; provenance is attached
-automatically for a public repository and package.
+automatically for a public repository and package. Staged publishing
+(<https://docs.npmjs.com/staged-publishing>, checked 2026-12-20) needs npm
+CLI ≥ 11.15.0; `npm stage publish <tarball> --tag next --access public
+--provenance` was dry-run with npm 11.21.3 on 2026-12-20. Not documented by
+npm on that date: whether provenance is attached to a staged version, and
+whether staging counts as the first use a new trusted publisher needs within
+2 days (if it expires, delete and recreate it).
 
 ## Model
 
@@ -28,9 +36,13 @@ automatically for a public repository and package.
 - Publishing: **Actions → release → Run workflow** on `main` (or
   `release/1.x`), type the version and the dist-tag, then approve the
   `npm-publish` environment. The workflow runs every gate, packs once,
-  checksums, publishes that exact tarball, creates the tag and the GitHub
-  Release (tarball + `SHA256SUMS.txt` attached, notes from CHANGELOG.md), and
-  smoke-tests the published version from the registry.
+  checksums, and **stages** that exact tarball on npm. Then approve it on
+  npmjs.com → package → **Staged Packages** (2FA); until then nobody can
+  install it. The workflow waits up to 2 hours, smoke-tests the public version
+  from the registry, and only then creates the tag and the GitHub Release
+  (tarball + `SHA256SUMS.txt` attached, notes from CHANGELOG.md). Not approved
+  in time: no tag or release; approve or reject on npmjs.com, then re-run the
+  failed jobs.
 
 ### dist-tags
 
@@ -61,7 +73,8 @@ dependencies); the weekly `audit` workflow reports them for review.
 2. Merge the "chore: version packages" PR → `2.0.0-next.0` (prerelease mode
    is already entered: `.changeset/pre.json`). Close and reopen it first so
    CI runs on it (see above).
-3. Run **release** with version `2.0.0-next.0`, dist-tag `next`; approve.
+3. Run **release** with version `2.0.0-next.0`, dist-tag `next`; approve on
+   GitHub, then approve the staged version on npmjs.com.
 4. Prerelease smoke test (the workflow does it; repeat by hand):
 
    ```bash
@@ -79,7 +92,8 @@ dependencies); the weekly `audit` workflow reports them for review.
    npx changeset pre exit
    ```
 
-6. Run **release** with version `2.0.0`, dist-tag `latest`; approve.
+6. Run **release** with version `2.0.0`, dist-tag `latest`; approve on GitHub,
+   then approve the staged version on npmjs.com.
 7. Post-publish verification (record results in the release report):
    - `npm view mongoose-encryption-decryption@2.0.0` shows the provenance
      attestation; the npm page shows the provenance badge and renders the
@@ -150,8 +164,9 @@ None of this is done by the repository; do it once.
 2. Packages → `mongoose-encryption-decryption` → Settings → **Trusted
    Publisher** → GitHub Actions: owner `ismail-bs`, repository
    `mongoose-encryption-decryption`, workflow `release.yml`, environment
-   `npm-publish`. Publish within the window npm gives for a new
-   configuration, or recreate it.
+   `npm-publish`. Allowed actions: leave **Allow npm publish** and **Allow
+   npm dist-tag** unticked, so this publisher can only stage. Use it within
+   2 days (npm expires unused configurations), or recreate it.
 3. Same page → Publishing access → "Require two-factor authentication and
    disallow tokens" (trusted publishing keeps working).
 4. Revoke any old automation or granular tokens (Account → Access Tokens).
