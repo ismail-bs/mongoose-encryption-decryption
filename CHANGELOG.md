@@ -1,0 +1,104 @@
+# Changelog
+
+## 2.0.0 — detailed notes
+
+A rewrite. Every 1.2.x configuration and stored value keeps working, and 1.x-style configurations keep writing the 1.2.x format by default so an upgrade can be rolled back. See [docs/MIGRATION.md](docs/MIGRATION.md) for every behavior difference.
+
+### How it works now
+
+Values are encrypted where Mongoose hands data to the MongoDB driver, and decrypted where results come back. Mongoose has finished its own work by then, so hooks, setters, validators and defaults see plain values and behave as they do without the plugin, and a document in memory never holds encrypted values.
+
+### Security
+
+- Values written in the v2 format use AES-256-GCM, which also detects changed values. Version 1 used AES-256-CBC without any integrity check. The v2 format is the default for configurations using `keys` or `fields`, and opt-in (`writeFormat: 'v2'`) for 1.x-style configurations.
+- A value is tied to the path of its field: copied to another field, it is refused.
+- A value is never stored unencrypted when encryption fails. Version 1 logged the error and stored the plain value.
+- A wrong key or a changed value throws a `DecryptionError`. Version 1 returned the encrypted text.
+- `$set` updates and `updateMany` are encrypted. 1.2.1 stored them in plaintext.
+- Numbers, dates and subdocument paths are no longer silently dropped (1.2.1 never stored them).
+- Keys are 32 random bytes. A passphrase (`privateKey`) is turned into a key with scrypt; version 1 used the first half of a SHA-256 hash.
+- Text that looks like an encrypted value is encrypted like any other text.
+- Schema defaults of encrypted fields are encrypted, also when Mongoose adds them during an upsert or to a subdocument in an update.
+- Untrusted input cannot change object prototypes: a `__proto__` key is kept as a field.
+- Values that BSON would silently change inside an object (a `Set`, an invalid `Date`, functions, symbols) throw `EncryptionError` instead of being stored changed.
+- Operations that would silently compare encrypted text now throw `UnsupportedOperationError`: grouping by an encrypted field (`$group`, `$bucket`, `$bucketAuto`, `$sortByCount`), `arrayFilters` conditions and `$push` with `$sort` on one, sorts on `Model.collection` in every form, `$expr` through `$$ROOT`/`$getField`, indexes created on one, and the legacy `initializeOrderedBulkOp()`/`initializeUnorderedBulkOp()` API (use `bulkWrite`).
+- Unknown option names throw (`EncryptionConfigError`), so a misspelled protection such as `bindToDocumnet` is not silently off; 1.x-style configs (`encodedFields`) only warn (`MED_CFG001`), as 1.x ignored them.
+- A field encrypted by two uses of the plugin on one schema (for example a global `mongoose.plugin()` and the schema's own) is refused instead of encrypted twice; 1.x-style configs drop the duplicate with a warning.
+- A `searchKey` equal to an encryption key is refused.
+- `reencryptAll()` no longer gives a document that changed during the run the search hash of its old value; it reads in `_id` order and returns `lastId` for resuming.
+- GCM nonces stay unique in processes started from a V8 startup snapshot.
+- A filter that compares a whole subdocument containing an encrypted field (`{ sub: { ssn, kind } }`, `$ne`, `$in`, an array element) is refused through Mongoose too: an upsert with it stored the value in plaintext, and queries sent it to the server.
+- `tenantKeys`: an update with a collation cannot write encrypted fields (it could match another tenant's documents); `forget()` during a running load no longer brings deleted keys back; a shredded tenant's documents can still be counted, deleted and updated on readable fields; tenant ids in filters are cast like the schema casts them; `load()` failures arrive as `KeysUnavailableError` with the original as `cause` and are remembered for 5 seconds.
+- `decrypt: false` is refused on every operation but `find`, `findOne` and `aggregate` (on `distinct` it used to return plain text).
+- Options inside `searchable` and `legacy` are validated, and an empty 1.x field list still checks the other options.
+- A searchable field set to `undefined` through `Model.collection` loses its old search hash.
+- `tenantKeys`: updates that write encrypted fields are sent with an exact collation, so a collection's default collation cannot match another tenant's documents; failed loads are capped at `maxTenants` and expire, so made-up tenant ids cannot grow memory.
+- `Model.collection.distinct(…, { decrypt: false })` is refused like `Model.distinct` (it returned plain text).
+- Key rings, key providers and field ciphers print as `[keys hidden]` in `util.inspect`, `console.log`, loggers and `JSON.stringify`; they printed the raw keys.
+- `tenantKeys`: `forget()` cancels every load already running for the tenant, so it can never bring deleted keys back; `collation: null` or `false` no longer lets a collection's default collation choose another tenant's document.
+- Mongoose 6: `Model.update()`, `Query#update()`, `Document#update()`, `Model.remove()` and `Model.collection.insert/update/remove` are encrypted and rewritten (they bypassed the plugin and stored plain text); `findAndModify`, `findAndRemove` and `mapReduce` on the collection are refused.
+- Mongoose 8.9+: `connection.bulkWrite()` with operations of an encrypted model is refused on every connection (it sent them past the plugin, in plain text); use `Model.bulkWrite()`. Mongoose receives copies of the operations as they were checked.
+- A stored value that differs from the text this package writes (even in unused bits of its base64) fails with `DecryptionError`; a key given as text must be the exact hex or base64 of 32 bytes (a 43-character passphrase was taken as a raw key).
+- Values are encoded with the BSON library of the model's own Mongoose, so two installed copies of Mongoose (pnpm, `npm link`, monorepos) no longer break encryption of objects.
+- A damaged or truncated value of a configured key (`med2.<id>.` with invalid data) throws `DecryptionError` instead of being returned as text.
+- The older `bulkWrite` form `{ insertOne: <document> }`, `Map` updates and documents, and `_id` filters that are patterns or lists (with `bindToDocument`) are handled safely.
+
+### Added
+
+- Fields of any type: numbers, dates, booleans, ObjectIds, buffers, decimals and arrays of them come back with their type. Version 1 was for strings.
+- Key rotation: `keys` takes several keys, and every value records the key it was written with.
+- `Model.reencryptAll()` rewrites stored data with the current key. It also encrypts data stored before the plugin was added and upgrades version 1 data.
+- Searchable fields: query encrypted fields for equality through a keyed hash, with optional `normalize` and `unique`, also in `$match` stages at the start of an aggregation.
+- `updateMany`, `replaceOne`, `findOneAndReplace`, `bulkWrite`, `bulkSave` and `document.updateOne`.
+- `$push` with `$each`, positional updates (`a.$.b`, `a.$[].b`, `a.$[x].b`, `a.0.b`), upserts and `$setOnInsert`.
+- Arrays of values, arrays of subdocuments, arrays inside subdocuments, discriminators.
+- `lean()` results, `populate`, cursors, `distinct` and `aggregate` (with its cursors) are decrypted.
+- `Mixed` fields keep the type of what they hold, including the types inside objects.
+- `requireEncrypted` rejects stored values that are not encrypted.
+- `Model.encryptFields()`, `Model.decryptFields()` and `Model.blindIndex()`.
+- Error classes: `EncryptionError`, `EncryptionConfigError`, `DecryptionError`, `UnsupportedOperationError`, each with a stable `code` (`ERR_MED_*`).
+- `writeFormat` option (`'v1'` rollback-safe, `'v2'` authenticated) and one-time warnings with stable codes (`MED_SEC001`, `MED_DEP001`, `MED_CFG001`).
+- `bindToDocument`: lock encrypted values to the `_id` of their document, so a value copied into another document fails to decrypt (opt-in; `med2d.` format).
+- `createKeyProvider` and the `keyProvider` option: keys loaded at run time from any KMS or vault (envelope encryption), refreshed without a restart, failing closed (`KeysUnavailableError`, `ERR_MED_KEYS`; warning `MED_KEY001`).
+- `createFieldCipher`: encrypt and decrypt plain data in the plugin's format without a model (queues, exports, the plain MongoDB driver).
+- `encryptAllExcept`: encrypt every field except the listed ones, so fields added later are encrypted by default.
+- Audit and metrics events through `diagnostics_channel` (`DiagnosticChannels`): decryption failures, key loads, re-encryption runs; never values or keys.
+- `tenantKeys` with `createTenantKeyProvider`: keys per tenant for multi-tenant apps. Deleting a tenant's key makes all of its encrypted data unreadable, backups included (crypto-shredding); a value copied into another tenant's document fails to decrypt.
+- A read audit event, `DiagnosticChannels.DECRYPT`: one event per document whose encrypted fields were read (model, operation, document `_id`, field paths; never values).
+- The `decrypt: false` read option (`find`, `findOne` and `aggregate`, with `lean()`): documents exactly as stored, for exports that must not hold plaintext.
+- `Model.blindIndex(path, value, tenantId)` takes the tenant with `tenantKeys`.
+- `npx mongoose-encryption-decryption generate-key` prints new random keys.
+- `reencryptAll({ continueOnError: true })` counts unreadable documents (`failed`, `failedIds`) instead of stopping.
+- Tested migration scripts from mongoose-encryption 3.x and mongoose-field-encryption 7.x ([docs/MIGRATING-FROM-OTHER-PLUGINS.md](docs/MIGRATING-FROM-OTHER-PLUGINS.md)).
+- TypeScript types for the options and the model statics. ES module entry point.
+- Mongoose 6.6+, all of Mongoose 7, Mongoose 8 and 9.
+
+### Changed
+
+- `mongoose` is a peer dependency (`^6.6 || ^7 || ^8 || ^9`, wider than 1.2.1's `^7.4.1`). The package has no dependencies; `bcrypt` is removed.
+- The options are checked when the plugin is added: with `fields`, unknown fields and overlapping paths throw an `EncryptionConfigError`. With `encodedFields`, the 1.x leniency stays (unknown paths, duplicates and an empty list warn instead).
+- The plugin must be added to the schema of the model. On a schema that is used for subdocuments, the first write fails with a Mongoose validation error wrapping an `EncryptionConfigError`.
+- A query on an encrypted field throws unless the field is searchable, and so does sorting by one. In version 1 such a query matched nothing.
+- Operators that cannot work on encrypted values (`$inc`, `$rename`, `$pull` by value, ...) throw an `UnsupportedOperationError`.
+- `Model.collection` encrypts and decrypts too.
+- Node.js 18 or newer.
+
+### Deprecated
+
+- The environment variables `ALGORITHM`, `HASH_ALGORITHM` and `IV_DIVIDER_SIGN` (still read, `MED_DEP001` warning). Use the `legacy` option; they will be ignored from 3.0.0.
+
+### Fixed
+
+- The plugin failed on Mongoose 9 (`Cannot read properties of undefined (reading 'length')`).
+
+## 1.2.1
+
+- Documentation.
+
+## 1.2.0
+
+- Encryption and decryption of nested objects.
+
+## 1.0.0
+
+- Initial release.

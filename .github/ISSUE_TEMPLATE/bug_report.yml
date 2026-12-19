@@ -1,0 +1,32 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problems: do not open an issue.** Use Security → Report a vulnerability.
+        Never paste real keys, passphrases or personal data; use fake ones.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: package, Mongoose, MongoDB server, Node.js
+      placeholder: 2.0.0, Mongoose 8.24.15, MongoDB 8.0, Node.js 24.24
+    validations: { required: true }
+  - type: textarea
+    id: config
+    attributes:
+      label: Plugin options and schema (with fake keys)
+      render: ts
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce, expected and actual result
+    validations: { required: true }
+  - type: dropdown
+    id: format
+    attributes:
+      label: Does it involve data written by 1.x or by writeFormat 'v1'?
+      options: ['No', 'Yes', "Don't know"]

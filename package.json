@@ -1,77 +1,132 @@
 {
   "name": "mongoose-encryption-decryption",
   "version": "1.2.1",
-  "description": "Mongoose Encryption Decryption",
-  "author": "Md Ismail Hosen",
-  "license": "MIT",
-  "main": "dist/index.js",
+  "description": "Field-level encryption for Mongoose: AES-256-GCM, key rotation, searchable encrypted fields, KMS keys. Any MongoDB edition, TypeScript, no deps.",
   "keywords": [
-    "mongo",
-    "mongodb",
     "mongoose",
+    "mongoose-plugin",
+    "mongodb",
+    "field-level-encryption",
+    "field-encryption",
     "encryption",
-    "encrypt",
     "decryption",
+    "aes-256-gcm",
+    "key-rotation",
+    "blind-index",
+    "searchable-encryption",
+    "encrypt",
     "decrypt",
-    "schema",
-    "config",
-    "algorithms",
-    "authentication",
+    "pii",
+    "typescript",
+    "plugin",
+    "mongodb-encryption",
+    "field level encryption",
+    "encryption-at-rest",
+    "aes",
+    "aes-gcm",
+    "kms",
+    "envelope-encryption",
+    "csfle",
+    "queryable-encryption",
+    "data-protection",
+    "gdpr",
+    "hipaa",
     "security",
-    "key",
-    "hook",
-    "mongoose-hooks",
-    "middleware",
-    "objects",
-    "nested-objects"
+    "crypto",
+    "nodejs"
   ],
-  "files": [
-    "dist"
-  ],
+  "homepage": "https://github.com/ismail-bs/mongoose-encryption-decryption#readme",
+  "bugs": {
+    "url": "https://github.com/ismail-bs/mongoose-encryption-decryption/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ismail-bs/mongoose-encryption-decryption.git"
   },
-  "bugs": {
-    "url": "https://github.com/ismail-bs/mongoose-encryption-decryption/issues"
+  "license": "MIT",
+  "author": "Md Ismail Hosen",
+  "type": "commonjs",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "mongoose-encryption-decryption": "./dist/cli.js"
   },
-  "homepage": "https://github.com/ismail-bs/mongoose-encryption-decryption#readme",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "start:dev": "nodemon --watch 'src/**/*.ts' --exec 'ts-node' src/main.ts",
-    "start": "node dist/index.js",
-    "test": "jest",
-    "test:watch": "jest --watch",
-    "test:e2e": "jest --config ./test/jest-e2e.json"
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/write-esm-entry.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "compat:install": "npm install --prefix compat --ignore-scripts --no-audit --no-fund",
+    "test:compat": "npm run -s build && vitest run -c vitest.compat.config.ts",
+    "test:examples": "node scripts/check-examples.mjs",
+    "docs": "typedoc",
+    "docs:check": "typedoc --emit none",
+    "bench": "node bench/crypto.bench.js",
+    "size": "size-limit",
+    "lint:package": "publint --strict --pack npm && attw --pack . --profile node16",
+    "pack:check": "node scripts/check-pack.mjs",
+    "docker:up": "docker compose --profile ${MONGO:-mongo8} up -d --wait",
+    "docker:down": "docker compose --profile mongo6 --profile mongo7 --profile mongo8 --profile mongo9 down",
+    "test:matrix": "bash scripts/test-matrix.sh",
+    "gates": "bash scripts/prepublish-gates.sh",
+    "changeset": "changeset",
+    "prepublishOnly": "npm run gates -- --quick",
+    "bench:compare": "bash scripts/bench-compare.sh"
+  },
+  "peerDependencies": {
+    "mongoose": "^6.6.0 || ^7.0.0 || ^8.0.0 || ^9.0.0"
   },
   "devDependencies": {
-    "@types/jest": "^29.5.3",
+    "@arethetypeswrong/cli": "^0.18.6",
+    "@changesets/cli": "^2",
+    "@eslint/js": "^9",
+    "@size-limit/preset-small-lib": "^14.3.0",
     "@types/node": "^20.4.5",
-    "jest": "^29.6.1",
-    "nodemon": "^3.0.1",
-    "ts-jest": "^29.1.1",
-    "ts-node": "^10.9.1",
-    "typescript": "^5.1.6"
+    "@vitest/coverage-v8": "3.2.4",
+    "eslint": "^9",
+    "eslint-plugin-tsdoc": "^0.5.4",
+    "fast-check": "^3.23.0",
+    "mongoose": "^7.4.1",
+    "prettier": "^3.10.3",
+    "publint": "^0.3.25",
+    "size-limit": "^14.3.0",
+    "typedoc": "^0.28",
+    "typescript": "^5.1.6",
+    "typescript-eslint": "^8.76.0",
+    "vitest": "^3.0.0"
   },
-  "dependencies": {
-    "bcrypt": "^5.1.0",
-    "mongoose": "^7.4.1"
-  },
-  "jest": {
-    "moduleFileExtensions": [
-      "js",
-      "json",
-      "ts"
-    ],
-    "rootDir": "src",
-    "testRegex": ".*\\.spec\\.ts$",
-    "transform": {
-      "^.+\\.(t|j)s$": "ts-jest"
-    },
-    "collectCoverageFrom": [
-      "**/*.(t|j)s"
-    ],
-    "coverageDirectory": "../coverage",
-    "testEnvironment": "node"
+  "packageManager": "yarn@1.22.22",
+  "resolutions": {
+    "vite": "^6.3.0"
   }
 }

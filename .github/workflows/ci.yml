@@ -1,0 +1,149 @@
+# Lint, types, docs, package checks, and the test matrix.
+# Every action is pinned to a full commit SHA (tag in the comment); Dependabot
+# keeps them current. No secrets are used.
+name: ci
+
+on:
+  push:
+    branches: [main, 'release/**']
+  pull_request:
+  # The full matrix weekly, so a new Node.js, Mongoose or MongoDB release that
+  # breaks something is caught even without changes here.
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, types, docs, package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: yarn
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: bash scripts/prepublish-gates.sh --quick
+
+  # Pull requests run the edges of the support range (oldest and newest
+  # Node.js for every Mongoose line, oldest and newest MongoDB); pushes to main
+  # and release branches, the weekly run and a manual run test every
+  # combination, so nothing is released without the full matrix.
+  plan:
+    name: Plan the test matrix
+    runs-on: ubuntu-latest
+    outputs:
+      test: ${{ steps.plan.outputs.test }}
+      servers: ${{ steps.plan.outputs.servers }}
+    steps:
+      - id: plan
+        env:
+          FULL: ${{ github.event_name != 'pull_request' }}
+        shell: python
+        run: |
+          import json, os
+          # Node 18 and 20 are end of life but still allowed by "engines"; they
+          # stay tested until their removal is approved (ADR 0005 in docs/ARCHITECTURE.md).
+          # The oldest supported release of each line where it matters (6.6.0,
+          # 7.0.0: older drivers, see decryptingCursor in src/plugin.ts) and the
+          # latest of every line, each against a MongoDB server it works with.
+          server = {'6.6.0': '6.0', '6': '7.0', '7.0.0': '6.0', '7': '7.0', '8': '8.0', '9': '9.0'}
+          def row(node, mongoose):
+              return {'node': node, 'mongoose': mongoose, 'mongodb': server[mongoose]}
+          if os.environ['FULL'] == 'true':
+              # Mongoose 9 needs Node.js >= 20.19.
+              test = [row(n, m) for n in [18, 20, 22, 24, 26] for m in server if not (n == 18 and m == '9')]
+              servers = [('6.0', '8'), ('7.0', '8'), ('8.0', '9'), ('9.0', '9')]
+          else:
+              test = [row(18, m) for m in ['6.6.0', '7.0.0', '8']] + [row(20, '9')]
+              test += [row(26, m) for m in ['6', '7', '8', '9']]
+              servers = [('6.0', '8'), ('9.0', '9')]
+          servers = [{'mongodb': d, 'mongoose': m} for d, m in servers]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('test=' + json.dumps({'include': test}) + '\n')
+              out.write('servers=' + json.dumps({'include': servers}) + '\n')
+          print(f'{len(test)} test jobs, {len(servers)} server jobs')
+
+  test:
+    name: Node ${{ matrix.node }} · Mongoose ${{ matrix.mongoose }} · MongoDB ${{ matrix.mongodb }}
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.test) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: yarn
+      - uses: ./.github/actions/mongodb
+        with:
+          version: ${{ matrix.mongodb }}
+      # --ignore-engines: some dev tools require a newer Node.js than the
+      # runtime we test; they are not used by the test step.
+      - run: yarn install --frozen-lockfile --ignore-scripts --ignore-engines
+      - run: npm install --no-save --no-package-lock --ignore-scripts mongoose@${{ matrix.mongoose }}
+      - run: npx vitest run
+        env:
+          MED_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/med_test?directConnection=true
+
+  mongodb-versions:
+    name: MongoDB ${{ matrix.mongodb }} · Mongoose ${{ matrix.mongoose }}
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # MongoDB 6.0 is end of life (2025-07-31) and still tested.
+      matrix: ${{ fromJSON(needs.plan.outputs.servers) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: yarn
+      - uses: ./.github/actions/mongodb
+        with:
+          version: ${{ matrix.mongodb }}
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: npm install --no-save --no-package-lock --ignore-scripts mongoose@${{ matrix.mongoose }}
+      - run: npx vitest run --coverage
+        env:
+          MED_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/med_test?directConnection=true
+
+  examples:
+    name: Examples, docs samples, clean-room install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: yarn
+      - uses: ./.github/actions/mongodb
+        with:
+          version: '8.0'
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: npm run build
+      - run: node scripts/check-examples.mjs
+        env:
+          MED_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/med_examples?directConnection=true
+      - run: node scripts/clean-room.mjs
+        env:
+          MED_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/med_cleanroom?directConnection=true

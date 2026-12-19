@@ -1,0 +1,12 @@
+dist
+docs/api
+coverage
+compat/node_modules
+yarn.lock
+CHANGELOG.md
+test/fixtures
+*.md
+.backup
+.examples-check
+# Written by `changeset version` in its own layout (the version PR must pass CI).
+.changeset/*.json

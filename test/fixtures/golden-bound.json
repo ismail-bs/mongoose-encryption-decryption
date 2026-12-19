@@ -1,0 +1,27 @@
+{
+  "generatedWith": "2.0.0",
+  "key": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=",
+  "bound": [
+    {
+      "idType": "objectId",
+      "id": "6b2500000000000000000001",
+      "path": "ssn",
+      "plaintext": "123-45-6789",
+      "stored": "med2d.g2.ZEYlnLLoA8bC6qoR-rKb04bUZepoDLHZnyBUqwHzot1KfWCzodn46A"
+    },
+    {
+      "idType": "string",
+      "id": "user-42",
+      "path": "ssn",
+      "plaintext": "123-45-6789",
+      "stored": "med2d.g2.GrijXSN_I8n6pYElGOyZxuDY4SlDdVNg7gea1n3BYVaHurlp7b7D-Q"
+    },
+    {
+      "idType": "number",
+      "id": 7,
+      "path": "ssn",
+      "plaintext": "123-45-6789",
+      "stored": "med2d.g2.NJm48DYgHY1voTXmfO0c2sQsy8AoMNe65XAc7sfKM8vHGH27Q1nwJw"
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+# Test databases only (never production). Each MongoDB version runs as a
+# single-node replica set, because transactions and change streams need one.
+# Data lives in tmpfs (RAM): fast, and nothing is left on disk.
+#
+#   docker compose --profile mongo8 up -d --wait   # or mongo6 / mongo7 / mongo9
+#   MED_TEST_MONGODB_URI='mongodb://127.0.0.1:27108/med_test?directConnection=true' npm test
+#
+# Ports: 27106 (6.0, end of life 2025-07-31), 27107 (7.0), 27108 (8.0), 27109 (9.0),
+# published on 127.0.0.1 only: these servers have no password, so they must
+# not be reachable from the network.
+x-mongo: &mongo
+  command: ['--replSet', 'rs0', '--bind_ip_all']
+  tmpfs:
+    - /data/db
+    - /data/configdb
+  healthcheck:
+    # Initiates the replica set on first run, then reports healthy once this
+    # node is primary.
+    test:
+      - CMD
+      - mongosh
+      - --quiet
+      - --eval
+      - "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; if (!db.hello().isWritablePrimary) quit(1)"
+    interval: 2s
+    timeout: 10s
+    retries: 30
+    start_period: 5s
+
+services:
+  mongo6:
+    <<: *mongo
+    image: mongo:6.0
+    profiles: [mongo6]
+    ports: ['127.0.0.1:27106:27017']
+  mongo7:
+    <<: *mongo
+    image: mongo:7.0
+    profiles: [mongo7]
+    ports: ['127.0.0.1:27107:27017']
+  mongo8:
+    <<: *mongo
+    image: mongo:8.0
+    profiles: [mongo8]
+    ports: ['127.0.0.1:27108:27017']
+  mongo9:
+    <<: *mongo
+    image: mongo:9.0
+    profiles: [mongo9]
+    ports: ['127.0.0.1:27109:27017']
