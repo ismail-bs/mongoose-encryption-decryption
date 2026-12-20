@@ -37,6 +37,17 @@ supported() {
   return 0
 }
 
+# The test runner for a Node.js major: Vitest 4 needs Node.js 20+, and the
+# package supports Node.js 18, where the same tests run with Vitest 3. Named
+# explicitly every time, so a shared working folder never keeps the other one.
+vitest_for() {
+  if [[ "${1%%.*}" -lt 20 ]]; then
+    echo "vitest@3.2.7 @vitest/coverage-v8@3.2.7"
+  else
+    echo "vitest@4.1.12 @vitest/coverage-v8@4.1.12"
+  fi
+}
+
 record() {
   RESULTS+=("$1")
   [[ "$1" == *FAIL* ]] && FAILED=1 || true
@@ -60,7 +71,7 @@ run_docker() {
           --network "$network" \
           -v "$ROOT:/src:ro" \
           -e "MED_TEST_MONGODB_URI=mongodb://${service}:27017/med_matrix?directConnection=true" \
-          -e "MONGOOSE=${mongoose}" -e "COMPAT=${COMPAT:-0}" \
+          -e "MONGOOSE=${mongoose}" -e "COMPAT=${COMPAT:-0}" -e "VITEST=$(vitest_for "$node")" \
           "node:${node}" bash -c '
             set -e
             mkdir /app && cd /src && tar --exclude=./node_modules --exclude=./compat/node_modules --exclude=./dist --exclude=./.backup -cf - . | (cd /app && tar xf -)
@@ -68,7 +79,8 @@ run_docker() {
             # node:26 images no longer include yarn; use the version package.json names.
             command -v yarn >/dev/null || npm install -g --silent yarn@1.22.22
             yarn install --frozen-lockfile --ignore-engines --silent
-            npm install --no-save --no-package-lock --ignore-scripts "mongoose@${MONGOOSE}" >/dev/null
+            # shellcheck disable=SC2086 # VITEST holds two package names
+            npm install --no-save --no-package-lock --ignore-scripts "mongoose@${MONGOOSE}" $VITEST >/dev/null
             npx vitest run
             if [ "$COMPAT" = "1" ]; then npm run -s build >/dev/null && npm run -s compat:install >/dev/null && npx vitest run -c vitest.compat.config.ts; fi
           '; then record "PASS  ${label}"; else record "FAIL  ${label}"; fi
@@ -95,7 +107,8 @@ run_local() {
     nvm use --silent "$node" >/dev/null
     for mongoose in $MONGOOSE_VERSIONS; do
       supported "$(node -p 'process.versions.node')" "$mongoose" || continue
-      (cd "$work" && npm install --no-save --no-package-lock --ignore-scripts "mongoose@${mongoose}" >/dev/null 2>&1)
+      # shellcheck disable=SC2046 # two package names, split on purpose
+      (cd "$work" && npm install --no-save --no-package-lock --ignore-scripts "mongoose@${mongoose}" $(vitest_for "$(node -p 'process.versions.node')") >/dev/null 2>&1)
       local actual
       actual="$(cd "$work" && node -p 'require("mongoose").version')"
       for entry in $MONGO_URIS; do
