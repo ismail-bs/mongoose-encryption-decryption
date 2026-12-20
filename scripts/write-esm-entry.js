@@ -3,6 +3,13 @@
 // code, which matters here: the plugin keeps a registry of instances and
 // proxied collections in module state, and two copies (the "dual package
 // hazard") would not see each other's registrations.
+//
+// It imports the namespace, never the default: `import cjs from './index.js'`
+// means module.exports in Node.js, but tools that honour `__esModule` (Bun,
+// Turbopack, and webpack, Rollup or Vite when they bundle the package) give
+// exports.default instead, so every re-export was undefined there (issue #2).
+// Named imports mean the same everywhere: Node.js detects them with
+// cjs-module-lexer, the others read the exports object.
 const fs = require('fs');
 const path = require('path');
 
@@ -12,10 +19,10 @@ const names = Object.keys(require(path.join(dist, 'index.js'))).filter(
 );
 
 const lines = [
-  "import cjs from './index.js';",
+  "import * as cjs from './index.js';",
   '',
   ...names.map((name) => `export const ${name} = cjs.${name};`),
-  'export default cjs.default;',
+  'export default cjs.mongooseEncryptionDecryption;',
   '',
 ];
 fs.writeFileSync(path.join(dist, 'index.mjs'), lines.join('\n'));
