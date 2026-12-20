@@ -1,7 +1,7 @@
 {
   "name": "mongoose-encryption-decryption",
   "version": "2.0.1",
-  "description": "Field-level encryption for Mongoose: AES-256-GCM, key rotation, searchable encrypted fields, KMS keys. Any MongoDB edition, TypeScript, no deps.",
+  "description": "Mongoose plugin to encrypt and decrypt fields: MongoDB field-level encryption with AES-256-GCM, key rotation, blind index search, KMS keys. TypeScript, no deps.",
   "keywords": [
     "mongoose",
     "mongoose-plugin",
@@ -33,7 +33,12 @@
     "hipaa",
     "security",
     "crypto",
-    "nodejs"
+    "nodejs",
+    "blind index",
+    "key rotation",
+    "encrypt fields",
+    "nestjs",
+    "nextjs"
   ],
   "homepage": "https://github.com/ismail-bs/mongoose-encryption-decryption#readme",
   "bugs": {
