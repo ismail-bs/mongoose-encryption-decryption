@@ -33,7 +33,9 @@ gate "tarball allowlist" node scripts/check-pack.mjs
 # Runtime dependencies only: the package ships with none, so this checks the
 # install surface users get. Dev-tool advisories are reviewed separately
 # (docs/RELEASING.md) and do not reach users.
-gate "npm audit (production, high+)" bash -c 'npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null 2>&1 && npm audit --omit=dev --audit-level=high; status=$?; rm -f package-lock.json; exit $status'
+# In a temporary folder: npm writes a package-lock.json to audit, and also
+# rewrites yarn.lock when one is present, which would leave the checkout dirty.
+gate "npm audit (production, high+)" bash -c 'dir=$(mktemp -d) && cp package.json "$dir" && cd "$dir" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null 2>&1 && npm audit --omit=dev --audit-level=high; status=$?; rm -rf "$dir"; exit $status'
 
 if [[ "$QUICK" == 0 ]]; then
   : "${MED_TEST_MONGODB_URI:?set MED_TEST_MONGODB_URI to a throwaway MongoDB for the database gates}"

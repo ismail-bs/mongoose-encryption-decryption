@@ -18,6 +18,10 @@
 npm install mongoose-encryption-decryption
 ```
 
+## Contents
+
+[Quick start](#quick-start) · [Keys](#keys) · [Encrypt fields in Mongoose](#encrypt-fields-in-mongoose) · [Encrypt everything except a few fields](#encrypt-everything-except-a-few-fields) · [Lock values to their document](#lock-values-to-their-document) · [Supported Mongoose methods](#supported-mongoose-methods) · [Querying encrypted fields](#querying-encrypted-fields) · [Key rotation](#key-rotation) · [Keys from a KMS or vault](#keys-from-a-kms-or-vault) · [Keys per customer (multi-tenant)](#keys-per-customer-multi-tenant-crypto-shredding) · [Encrypt and decrypt outside Mongoose](#encrypt-and-decrypt-outside-mongoose) · [Audit and monitoring](#audit-and-monitoring) · [Read values as stored](#read-values-as-stored-decrypt-false) · [NestJS](#nestjs) · [Options](#options) · [Errors](#errors) · [Security](#security) · [Migrating from v1](#migrating-from-v1) · [Supported versions](#supported-versions) · [Performance](#performance) · [Compared with mongoose-encryption, mongoose-field-encryption and MongoDB CSFLE](#compared-with-mongoose-encryption-mongoose-field-encryption-and-mongodb-csfle) · [Why this package / when not to use it](#why-this-package--when-not-to-use-it) · [FAQ](#faq)
+
 ## Quick start
 
 ```ts
@@ -50,10 +54,6 @@ npx mongoose-encryption-decryption generate-key
 (`--count 2` prints two, for example an encryption key and a search key; `--format hex` prints hex. In code: `generateKey()`.)
 
 Keep it in a secret manager or an environment variable, never in code, and back it up separately from the database: losing every key that encrypted a value means losing the value. Use a second, different key as `searchKey` if you use searchable fields. To load keys from a KMS or vault at run time, see [Keys from a KMS or vault](#keys-from-a-kms-or-vault); to change keys, see [Key rotation](#key-rotation).
-
-## Contents
-
-[Keys](#keys) · [Encrypt fields in Mongoose](#encrypt-fields-in-mongoose) · [Encrypt everything except a few fields](#encrypt-everything-except-a-few-fields) · [Lock values to their document](#lock-values-to-their-document) · [Supported Mongoose methods](#supported-mongoose-methods) · [Querying encrypted fields](#querying-encrypted-fields) · [Key rotation](#key-rotation) · [Keys from a KMS or vault](#keys-from-a-kms-or-vault) · [Keys per customer (multi-tenant)](#keys-per-customer-multi-tenant-crypto-shredding) · [Encrypt and decrypt outside Mongoose](#encrypt-and-decrypt-outside-mongoose) · [Audit and monitoring](#audit-and-monitoring) · [Read values as stored](#read-values-as-stored-decrypt-false) · [NestJS](#nestjs) · [Options](#options) · [Errors](#errors) · [Security](#security) · [Migrating from v1](#migrating-from-v1) · [Supported versions](#supported-versions) · [Performance](#performance) · [Compared with mongoose-encryption, mongoose-field-encryption and MongoDB CSFLE](#compared-with-mongoose-encryption-mongoose-field-encryption-and-mongodb-csfle) · [Why this package / when not to use it](#why-this-package--when-not-to-use-it) · [FAQ](#faq)
 
 ## Encrypt fields in Mongoose
 

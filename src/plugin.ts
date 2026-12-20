@@ -2404,7 +2404,8 @@ export function mongooseEncryptionDecryption(schema: any, options: EncryptionOpt
         'no integrity check) so that you can roll back to 1.2.x. Once you no longer need to, set ' +
         '"writeFormat: \'v2\'" (authenticated AES-256-GCM) and run Model.reencryptAll(). ' +
         'Set "writeFormat: \'v1\'" to keep the current format and silence this warning. ' +
-        'See docs/MIGRATION.md.',
+        // A full link: the installed package ships the README, not docs/.
+        'See https://github.com/ismail-bs/mongoose-encryption-decryption/blob/HEAD/docs/MIGRATION.md',
     );
   }
   const instance: Instance = {

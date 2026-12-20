@@ -1329,19 +1329,25 @@ export class Engine {
     leaf: Leaf,
     found?: SearchEquality[],
   ): void {
-    const cannot = (what: string): UnsupportedOperationError =>
+    // `equality`: the query asked for an exact value, which "searchable" can
+    // serve. Patterns and ranges cannot work on encrypted values at all, so
+    // suggesting "searchable" for them would send users the wrong way.
+    const cannot = (what: string, equality = false): UnsupportedOperationError =>
       new UnsupportedOperationError(
         leaf.searchable
           ? `The encrypted field "${leaf.path}" can only be queried for equality ($eq, $ne, $in, $nin), not with ${what}.`
-          : `The encrypted field "${leaf.path}" cannot be used in a query. Add it to "searchable" to query it for equality.`,
+          : equality
+            ? `The encrypted field "${leaf.path}" cannot be used in a query. Add it to "searchable" to query it for equality.`
+            : `The encrypted field "${leaf.path}" cannot be queried with ${what}: encrypted values cannot be ` +
+              'matched by pattern or range. Only equality works, on fields listed in "searchable".',
       );
     const indexKey = leaf.searchable ? siblingPath(key, leaf.searchable.indexKey) : '';
     const hash = (value: unknown): string => {
-      if (!leaf.searchable) {
-        throw cannot('a value');
-      }
       if (value instanceof RegExp) {
         throw cannot('a regular expression');
+      }
+      if (!leaf.searchable) {
+        throw cannot('a value', true);
       }
       return this.searchValue(leaf, value);
     };
