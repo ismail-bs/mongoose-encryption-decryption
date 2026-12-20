@@ -95,7 +95,12 @@ jobs:
       # --ignore-engines: some dev tools require a newer Node.js than the
       # runtime we test; they are not used by the test step.
       - run: yarn install --frozen-lockfile --ignore-scripts --ignore-engines
-      - run: npm install --no-save --no-package-lock --ignore-scripts mongoose@${{ matrix.mongoose }}
+      # Vitest 4 needs Node.js 20+, but the package supports Node.js 18: there
+      # the same tests and config run with Vitest 3. One install command, so a
+      # second --no-save install cannot undo the first.
+      - run: npm install --no-save --no-package-lock --ignore-scripts mongoose@${{ matrix.mongoose }} $VITEST
+        env:
+          VITEST: ${{ matrix.node == 18 && 'vitest@3.2.7 @vitest/coverage-v8@3.2.7' || '' }}
       - run: npx vitest run
         env:
           MED_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/med_test?directConnection=true

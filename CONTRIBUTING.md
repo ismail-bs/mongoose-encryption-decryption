@@ -83,3 +83,9 @@ line on the oldest and the newest Node.js, and the oldest and newest MongoDB
 (18 checks). Pushes to `main` and release branches, a weekly run and a manual
 run ("Run workflow" on the `ci` workflow) test every combination (41 checks),
 so nothing is released without the full matrix.
+
+The tests run with Vitest 4, which needs Node.js 20 or newer. The package
+still supports Node.js 18, so the Node.js 18 jobs (in CI and in
+`npm run test:matrix`) install Vitest 3 instead and run the same tests and
+configuration with it. Keep tests compatible with both until Node.js 18
+support is dropped.
