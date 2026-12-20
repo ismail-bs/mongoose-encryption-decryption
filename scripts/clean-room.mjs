@@ -1,6 +1,8 @@
 // Clean-room install test: installs the package into fresh projects (CommonJS,
-// ES modules, TypeScript), imports it the way users do, and runs a smoke test
-// against MongoDB. Proves the tarball works without anything from this repo.
+// ES modules, TypeScript, Next.js), imports it the way users do, and runs a
+// smoke test against MongoDB. Proves the tarball works without anything from
+// this repo. The Next.js project builds with Turbopack and with webpack: they
+// resolve the ES module entry with different CommonJS interop (issue #2).
 //
 //   node scripts/clean-room.mjs                       # packs this build first
 //   node scripts/clean-room.mjs --from-registry 2.0.0 # the published version
@@ -97,6 +99,35 @@ const projects = {
     },
     run: ['node', ['out/index.mjs']],
   },
+  // No database: building evaluates the page module, which is where a broken
+  // import fails ("First param to `schema.plugin()` must be a function").
+  nextjs: {
+    pkg: {},
+    files: {
+      'lib/model.ts': `import { Schema } from 'mongoose';
+import mongooseEncryptionDecryption, { fieldEncryption } from 'mongoose-encryption-decryption';
+new Schema({ email: String }).plugin(mongooseEncryptionDecryption, { encodedFields: ['email'], privateKey: 'k'.repeat(32) });
+new Schema({ email: String }).plugin(fieldEncryption, { encodedFields: ['email'], privateKey: 'k'.repeat(32) });
+export const ok = typeof mongooseEncryptionDecryption === 'function' && mongooseEncryptionDecryption === fieldEncryption;
+`,
+      'app/layout.tsx':
+        'export default function Layout({ children }: { children: React.ReactNode }) { return <html><body>{children}</body></html>; }\n',
+      'app/page.tsx': `import { ok } from '../lib/model';
+if (!ok) throw new Error('default import is not the plugin');
+export default function Page() { return <p>ok</p>; }
+`,
+    },
+    extra: [
+      'next@16',
+      'react@19',
+      'react-dom@19',
+      'typescript@5',
+      '@types/react@19',
+      '@types/node@22',
+    ],
+    run: ['npx', ['next', 'build']],
+    then: ['npx', ['next', 'build', '--webpack']],
+  },
 };
 
 let failed = 0;
@@ -108,10 +139,10 @@ for (const [name, project] of Object.entries(projects)) {
       join(dir, 'package.json'),
       JSON.stringify({ name: `clean-room-${name}`, private: true, ...project.pkg }),
     );
-    writeFileSync(
-      join(dir, project.file),
-      project.js ? project.code.replace(' as string', '') : project.code,
-    );
+    for (const [file, code] of Object.entries(project.files ?? { [project.file]: project.code })) {
+      sh('mkdir', ['-p', join(dir, file, '..')]);
+      writeFileSync(join(dir, file), project.js ? code.replace(' as string', '') : code);
+    }
     sh(
       'npm',
       [
@@ -129,14 +160,17 @@ for (const [name, project] of Object.entries(projects)) {
       writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify(project.tsconfig));
       sh('npx', ['tsc', '-p', '.'], dir);
     }
-    execFileSync(project.run[0], project.run[1], {
-      cwd: dir,
-      env: {
-        ...process.env,
-        MED_TEST_MONGODB_URI: uri.replace(/\/([^/?]*)(\?|$)/, `/$1_${name}$2`),
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    for (const [cmd, args] of [project.run, project.then].filter(Boolean)) {
+      execFileSync(cmd, args, {
+        cwd: dir,
+        env: {
+          ...process.env,
+          MED_TEST_MONGODB_URI: uri.replace(/\/([^/?]*)(\?|$)/, `/$1_${name}$2`),
+          NEXT_TELEMETRY_DISABLED: '1',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    }
     console.log(`✔ clean-room ${name} (node ${process.version}, mongoose ${mongoose})`);
   } catch (error) {
     failed++;
