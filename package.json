@@ -123,7 +123,7 @@
     "typedoc": "^0.28",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.76.0",
-    "vitest": "^3.2.7"
+    "vitest": "^4.1.11"
   },
   "packageManager": "yarn@1.22.22",
   "resolutions": {
