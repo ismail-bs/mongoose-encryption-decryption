@@ -1,6 +1,6 @@
 {
   "name": "mongoose-encryption-decryption",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Field-level encryption for Mongoose: AES-256-GCM, key rotation, searchable encrypted fields, KMS keys. Any MongoDB edition, TypeScript, no deps.",
   "keywords": [
     "mongoose",
