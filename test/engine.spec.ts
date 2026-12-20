@@ -122,6 +122,39 @@ describe('updates', () => {
 });
 
 describe('filters', () => {
+  test('errors say what can work: equality via "searchable", never patterns or ranges', () => {
+    const message = (filter: Record<string, unknown>): string => {
+      try {
+        engine.transformFilter(filter);
+      } catch (error) {
+        expect(error).toBeInstanceOf(UnsupportedOperationError);
+        return (error as Error).message;
+      }
+      throw new Error('expected an error');
+    };
+    // An exact value on a field that is not searchable: "searchable" would help.
+    for (const filter of [
+      { 'address.street': 'x' },
+      { 'address.street': { $eq: 'x' } },
+      { 'address.street': { $in: ['x'] } },
+    ]) {
+      expect(message(filter)).toMatch(/Add it to "searchable"/);
+    }
+    // Patterns and ranges: "searchable" would not help, so it is not suggested.
+    for (const filter of [
+      { 'address.street': /x/ },
+      { 'address.street': { $regex: 'x' } },
+      { 'address.street': { $gt: 'a' } },
+      { 'address.street': { $in: [/x/] } },
+    ]) {
+      const text = message(filter);
+      expect(text).toMatch(/cannot be matched by pattern or range/);
+      expect(text).not.toMatch(/Add it to/);
+    }
+    // A searchable field keeps its own message.
+    expect(message({ email: /x/ })).toMatch(/can only be queried for equality/);
+  });
+
   test('equality on a searchable field becomes a hash condition', () => {
     const out = engine.transformFilter({ email: 'a@x' });
     expect(Object.keys(out)).toEqual(['email__bidx']);

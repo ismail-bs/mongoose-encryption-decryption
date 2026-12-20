@@ -1,20 +1,24 @@
 # Changelog
 
-## 2.0.0-next.0
+## 2.0.0
 
 ### Major Changes
 
 - 78b27d6: Rewrite with AES-256-GCM, key rotation, searchable fields and full Mongoose operation coverage. Every 1.2.x configuration and stored value keeps working, and 1.x-style configs keep writing the 1.2.x format by default so you can roll back. Fixes 1.2.1 storing `$set` and `updateMany` values in plaintext. Works with Mongoose 6.6 through 9. New: values locked to their document (`bindToDocument`), keys from any KMS with refresh (`createKeyProvider`), keys per tenant with crypto-shredding (`tenantKeys`), a read audit event, encryption outside Mongoose (`createFieldCipher`), and `encryptAllExcept`. See docs/MIGRATION.md.
 
-## 2.0.0 — detailed notes
+### Patch Changes
+
+- Clearer messages, found by using the published prerelease as a new user would: a regular expression or range query on an encrypted field now says that patterns and ranges cannot work on encrypted values (it suggested "searchable", which only serves equality); the `MED_SEC001` upgrade warning links to the migration guide with a full URL (the installed package has no `docs/` folder); the README lists its contents before the quick start.
+
+### Details
 
 A rewrite. Every 1.2.x configuration and stored value keeps working, and 1.x-style configurations keep writing the 1.2.x format by default so an upgrade can be rolled back. See [docs/MIGRATION.md](docs/MIGRATION.md) for every behavior difference.
 
-### How it works now
+#### How it works now
 
 Values are encrypted where Mongoose hands data to the MongoDB driver, and decrypted where results come back. Mongoose has finished its own work by then, so hooks, setters, validators and defaults see plain values and behave as they do without the plugin, and a document in memory never holds encrypted values.
 
-### Security
+#### Security
 
 - Values written in the v2 format use AES-256-GCM, which also detects changed values. Version 1 used AES-256-CBC without any integrity check. The v2 format is the default for configurations using `keys` or `fields`, and opt-in (`writeFormat: 'v2'`) for 1.x-style configurations.
 - A value is tied to the path of its field: copied to another field, it is refused.
@@ -49,7 +53,7 @@ Values are encrypted where Mongoose hands data to the MongoDB driver, and decryp
 - A damaged or truncated value of a configured key (`med2.<id>.` with invalid data) throws `DecryptionError` instead of being returned as text.
 - The older `bulkWrite` form `{ insertOne: <document> }`, `Map` updates and documents, and `_id` filters that are patterns or lists (with `bindToDocument`) are handled safely.
 
-### Added
+#### Added
 
 - Fields of any type: numbers, dates, booleans, ObjectIds, buffers, decimals and arrays of them come back with their type. Version 1 was for strings.
 - Key rotation: `keys` takes several keys, and every value records the key it was written with.
@@ -79,7 +83,7 @@ Values are encrypted where Mongoose hands data to the MongoDB driver, and decryp
 - TypeScript types for the options and the model statics. ES module entry point.
 - Mongoose 6.6+, all of Mongoose 7, Mongoose 8 and 9.
 
-### Changed
+#### Changed
 
 - `mongoose` is a peer dependency (`^6.6 || ^7 || ^8 || ^9`, wider than 1.2.1's `^7.4.1`). The package has no dependencies; `bcrypt` is removed.
 - The options are checked when the plugin is added: with `fields`, unknown fields and overlapping paths throw an `EncryptionConfigError`. With `encodedFields`, the 1.x leniency stays (unknown paths, duplicates and an empty list warn instead).
@@ -89,13 +93,19 @@ Values are encrypted where Mongoose hands data to the MongoDB driver, and decryp
 - `Model.collection` encrypts and decrypts too.
 - Node.js 18 or newer.
 
-### Deprecated
+#### Deprecated
 
 - The environment variables `ALGORITHM`, `HASH_ALGORITHM` and `IV_DIVIDER_SIGN` (still read, `MED_DEP001` warning). Use the `legacy` option; they will be ignored from 3.0.0.
 
-### Fixed
+#### Fixed
 
 - The plugin failed on Mongoose 9 (`Cannot read properties of undefined (reading 'length')`).
+
+## 2.0.0-next.0
+
+### Major Changes
+
+- 78b27d6: Rewrite with AES-256-GCM, key rotation, searchable fields and full Mongoose operation coverage. Every 1.2.x configuration and stored value keeps working, and 1.x-style configs keep writing the 1.2.x format by default so you can roll back. Fixes 1.2.1 storing `$set` and `updateMany` values in plaintext. Works with Mongoose 6.6 through 9. New: values locked to their document (`bindToDocument`), keys from any KMS with refresh (`createKeyProvider`), keys per tenant with crypto-shredding (`tenantKeys`), a read audit event, encryption outside Mongoose (`createFieldCipher`), and `encryptAllExcept`. See docs/MIGRATION.md.
 
 ## 1.2.1
 
