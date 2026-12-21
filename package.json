@@ -1,6 +1,6 @@
 {
   "name": "mongoose-encryption-decryption",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Mongoose plugin to encrypt and decrypt fields: MongoDB field-level encryption with AES-256-GCM, key rotation, blind index search, KMS keys. TypeScript, no deps.",
   "keywords": [
     "mongoose",
