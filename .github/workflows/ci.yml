@@ -185,7 +185,9 @@ jobs:
           node-version: 24
           cache: yarn
       - run: yarn install --frozen-lockfile --ignore-scripts
-      - run: npx vitest run cli compat-layer crypto engine golden input-validation legacy-driver property
+      # Not with npx: the .cmd files Yarn 1 writes look for the tool relative to
+      # the current folder when npx starts them, and do not find it.
+      - run: node node_modules/vitest/vitest.mjs run cli compat-layer crypto engine golden input-validation legacy-driver property
       # The steps of "npm run build", which uses rm.
-      - run: npx tsc -p tsconfig.build.json && node scripts/write-esm-entry.js
+      - run: node node_modules/typescript/bin/tsc -p tsconfig.build.json && node scripts/write-esm-entry.js
       - run: node scripts/runtimes.mjs --only node,webpack,rollup,vite-ssr,next16
