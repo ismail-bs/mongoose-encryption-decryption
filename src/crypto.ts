@@ -254,13 +254,21 @@ export interface KeyInput {
   key: Buffer | string;
 }
 
+/**
+ * The key of the search hashes, or a list of them while it is being changed:
+ * the first one makes new hashes, queries look for the hashes of all of them.
+ *
+ * @since 2.1.0
+ */
+export type SearchKeyInput = Buffer | string | (Buffer | string)[];
+
 /** Options of {@link KeyRing}. Internal; the plugin options map onto these. */
 export interface KeyRingOptions {
   keys?: KeyInput[];
   /** Passphrase. Kept for version 1 compatibility; prefer `keys`. */
   privateKey?: string;
-  /** Key of the blind indexes of searchable fields. */
-  searchKey?: Buffer | string;
+  /** Key of the blind indexes of searchable fields; several during a rotation. */
+  searchKey?: SearchKeyInput;
   legacy?: LegacyOptions | false;
   /** Format of new values. Default `'v2'`. */
   writeFormat?: WriteFormat;
@@ -459,7 +467,8 @@ export class KeyRing {
   private readonly keys = new Map<string, KeyObject>();
   // Additional authenticated data per key id and field path, built once.
   private readonly aads = new Map<string, Buffer>();
-  private readonly searchKey?: Buffer;
+  /** The first one makes new hashes; the others only find older ones. */
+  private readonly searchKeys: Buffer[] = [];
   private readonly legacy?: LegacyReader;
   /** New string values are written in the v1 format (rollback-safe mode). */
   readonly writeLegacy: boolean = false;
@@ -557,26 +566,24 @@ export class KeyRing {
     this.primaryHeader = PREFIX + this.primaryId;
 
     if (options.searchKey !== undefined) {
-      // A copy: the caller may wipe or reuse its buffer after setup, which
-      // would otherwise change every search hash written afterwards.
-      this.searchKey = Buffer.from(parseKey(options.searchKey, '"searchKey"'));
+      this.searchKeys = parseSearchKeys(options.searchKey);
       // One key for two purposes would tie the search hashes to the
       // encryption: a leak of one would be a leak of both.
       for (const key of this.keys.values()) {
         const bytes = key.export();
-        if (bytes.length === this.searchKey.length && timingSafeEqual(bytes, this.searchKey)) {
+        if (this.searchKeys.some((searchKey) => sameKey(bytes, searchKey))) {
           throw new EncryptionConfigError(
             '"searchKey" must be a different key from the encryption keys. Create one with generateKey().',
           );
         }
       }
     } else if (passphrase !== undefined) {
-      this.searchKey = deriveKey(passphrase, SCRYPT_SALT_SEARCH);
+      this.searchKeys = [deriveKey(passphrase, SCRYPT_SALT_SEARCH)];
     }
   }
 
   get canSearch(): boolean {
-    return this.searchKey !== undefined;
+    return this.searchKeys.length > 0;
   }
 
   /**
@@ -841,15 +848,80 @@ export class KeyRing {
    * values in different fields do not share a hash.
    */
   blindIndex(path: string, value: unknown): string {
-    if (!this.searchKey) {
+    return this.hashes(this.searchKeys.slice(0, 1), path, value)[0];
+  }
+
+  /**
+   * The hashes a stored value can have: one per search key, that of new
+   * values first. More than one only while the search key is being changed.
+   */
+  blindIndexes(path: string, value: unknown): string[] {
+    return this.hashes(this.searchKeys, path, value);
+  }
+
+  /**
+   * The hashes of the start or end of a text (`part` is e.g. `suffix:4`), one
+   * per search key. The hash of a whole value continues with a type byte,
+   * never 0, so a part and a whole value cannot have the same hash input.
+   */
+  partIndexes(path: string, part: string, text: string): string[] {
+    return this.searchKeys.map((key) =>
+      createHmac('sha256', key).update(`${path}\0\0${part}\0${text}`).digest('base64url'),
+    );
+  }
+
+  private hashes(searchKeys: Buffer[], path: string, value: unknown): string[] {
+    if (searchKeys.length === 0) {
       throw new EncryptionConfigError('Searchable fields need "searchKey" (or "privateKey").');
     }
-    return createHmac('sha256', this.searchKey)
-      .update(path)
-      .update('\0')
-      .update(encodeValue(canonicalBinary(value)))
-      .digest('base64url');
+    const encoded = encodeValue(canonicalBinary(value));
+    return searchKeys.map((key) =>
+      createHmac('sha256', key).update(path).update('\0').update(encoded).digest('base64url'),
+    );
   }
+}
+
+/** What the text of a stored value tells without decrypting it. */
+export interface ValueForm {
+  /** Id of the key, for values in the version 2 format. */
+  keyId?: string;
+  /** Bound to its document (`bindToDocument`). */
+  bound?: boolean;
+  /** In the version 1 format. */
+  v1?: boolean;
+}
+
+/** The form of a version 2 value, or `undefined` for anything else. */
+export function valueForm(value: unknown): ValueForm | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const bound = BOUND_PATTERN.exec(value);
+  const match = bound ?? ENVELOPE_PATTERN.exec(value);
+  return match ? { keyId: match[1], bound: bound !== null } : undefined;
+}
+
+function sameKey(a: Buffer, b: Buffer): boolean {
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * The search keys as bytes, that of new hashes first. They are copies: the
+ * caller may wipe or reuse its buffer after setup, which would otherwise
+ * change every search hash written afterwards.
+ */
+export function parseSearchKeys(input: SearchKeyInput): Buffer[] {
+  if (!Array.isArray(input)) {
+    return [Buffer.from(parseKey(input, '"searchKey"'))];
+  }
+  if (input.length === 0) {
+    throw new EncryptionConfigError('"searchKey" must not be an empty list.');
+  }
+  const keys = input.map((key, index) => Buffer.from(parseKey(key, `"searchKey[${index}]"`)));
+  if (keys.some((key, index) => keys.slice(0, index).some((other) => sameKey(key, other)))) {
+    throw new EncryptionConfigError('"searchKey" lists the same key twice.');
+  }
+  return keys;
 }
 
 function reviveLegacy(type: string, value: unknown): unknown {
@@ -1054,4 +1126,4 @@ function assertStorable(value: unknown, seen = new Set<object>()): void {
   }
 }
 
-hideKeys(KeyRing, 'KeyRing', ['primaryKey', 'keys', 'searchKey', 'legacy']);
+hideKeys(KeyRing, 'KeyRing', ['primaryKey', 'keys', 'searchKeys', 'legacy']);

@@ -18,8 +18,17 @@
  * See docs/ARCHITECTURE.md (ADR 0002).
  */
 import { AsyncResource } from 'async_hooks';
-import { KeyInput, KeyRing, LegacyOptions, registerBson, WriteFormat } from './crypto';
+import type { Model } from 'mongoose';
 import {
+  KeyInput,
+  KeyRing,
+  LegacyOptions,
+  registerBson,
+  SearchKeyInput,
+  WriteFormat,
+} from './crypto';
+import {
+  DecryptAllEvent,
   DecryptEvent,
   DiagnosticChannels,
   listening,
@@ -40,7 +49,14 @@ import {
   TenantMaterial,
   tenantText,
 } from './keys';
-import { BindingMode, Engine, SearchEquality, TenantSource, tenantInFilter } from './engine';
+import {
+  BindingMode,
+  Engine,
+  SearchEquality,
+  StoredChange,
+  TenantSource,
+  tenantInFilter,
+} from './engine';
 import {
   EncryptionConfigError,
   EncryptionError,
@@ -51,6 +67,7 @@ import {
   allFieldsExcept,
   compilePaths,
   isPlainObject,
+  isPositional,
   fromMap,
   isRecord,
   isUnknownPathError,
@@ -58,6 +75,7 @@ import {
   raw,
   readableUnder,
   relate,
+  removeIndex,
   SearchableOptions,
 } from './paths';
 import { warnOnce, WarningCodes } from './warnings';
@@ -162,12 +180,16 @@ export interface EncryptionOptions {
   /**
    * Key of the hashes of searchable fields: 32 random bytes, separate from
    * the encryption keys. Required with `keys` when `searchable` is used;
-   * derived from `privateKey` otherwise. Changing it invalidates every
-   * stored hash (run `reencryptAll()`).
+   * derived from `privateKey` otherwise.
+   *
+   * To change it without missing results, pass a list (since 2.1.0): the
+   * first key makes new hashes, and queries find the hashes of all of them.
+   * Remove the old key once `reencryptAll()` has rebuilt every hash. See
+   * docs/QUERYING.md.
    *
    * @since 2.0.0
    */
-  searchKey?: Buffer | string;
+  searchKey?: SearchKeyInput;
   /**
    * Reject stored values that are not encrypted (throw `DecryptionError`)
    * instead of returning them. Turn it on once all existing data is
@@ -268,7 +290,7 @@ export interface ReencryptOptions {
    * pass `{ _id: { $gt: lastId } }` with the `lastId` of the previous result.
    */
   filter?: Record<string, unknown>;
-  /** Documents fetched per round trip: a positive integer. Default: 500. */
+  /** Documents fetched and written per round trip: a positive integer. Default: 500. */
   batchSize?: number;
   /** Count what would change without writing. */
   dryRun?: boolean;
@@ -283,7 +305,22 @@ export interface ReencryptOptions {
 }
 
 /**
- * Result of `Model.reencryptAll()`.
+ * Options of `Model.decryptAll()`.
+ *
+ * @since 2.1.0
+ */
+export interface DecryptAllOptions extends ReencryptOptions {
+  /**
+   * Must be `true`: the run writes readable values to the database, where
+   * backups and the oplog keep them too. Not needed with `dryRun`.
+   */
+  confirmPlaintext?: boolean;
+  /** Decrypt only these encrypted fields. Default: all of them. */
+  fields?: string[];
+}
+
+/**
+ * Result of `Model.reencryptAll()` and `Model.decryptAll()`.
  *
  * @since 2.0.0
  */
@@ -303,6 +340,41 @@ export interface ReencryptResult {
   failed: number;
   /** `_id`s of the first 100 documents counted in `failed`. */
   failedIds: unknown[];
+}
+
+/**
+ * Options of `Model.encryptionStatus()`.
+ *
+ * @since 2.1.0
+ */
+export type EncryptionStatusOptions = Pick<ReencryptOptions, 'filter' | 'batchSize'>;
+
+/**
+ * How the stored values of one encrypted field are written.
+ *
+ * @since 2.1.0
+ */
+export interface FieldStatus {
+  /** Values that are not encrypted (`null` and missing values do not count). */
+  plain: number;
+  /** Values in the 1.x format. Only told apart when `privateKey` is set; else `plain`. */
+  v1: number;
+  /** Values in the v2 format, per key id: `{ k2: 1200, k1: 3 }`. */
+  keys: Record<string, number>;
+  /** How many of the v2 values are bound to their document (`bindToDocument`). */
+  bound: number;
+}
+
+/**
+ * Result of `Model.encryptionStatus()`.
+ *
+ * @since 2.1.0
+ */
+export interface EncryptionStatus {
+  /** Documents read. */
+  scanned: number;
+  /** One entry per encrypted field, by its path. */
+  fields: Record<string, FieldStatus>;
 }
 
 /**
@@ -326,10 +398,72 @@ export interface EncryptionStatics {
    */
   blindIndex(path: string, value: unknown, tenantId?: TenantId): string;
   /**
+   * Every hash a stored value can have, that of new values first. Use it
+   * (with `$in`) instead of `blindIndex` in custom queries while `searchKey`
+   * is a list; with one search key it has one element.
+   *
+   * @since 2.1.0
+   */
+  blindIndexes(path: string, value: unknown, tenantId?: TenantId): string[];
+  /**
    * Rewrites stored documents so that every field is encrypted with the
    * current key: plain values, version 1 values and values of older keys.
    */
   reencryptAll(options?: ReencryptOptions): Promise<ReencryptResult>;
+  /**
+   * Turns stored values back into plain ones and removes their search
+   * hashes, for all encrypted fields or for `fields`: to stop encrypting a
+   * field, or to stop using the plugin. Stop writes first (the plugin
+   * encrypts what it writes), run it until `updated` and `skipped` are 0,
+   * then deploy the schema without the encryption.
+   *
+   * @throws {@link EncryptionConfigError} (`ERR_MED_CONFIG`) without
+   *   `confirmPlaintext: true`, for a field that is not encrypted, or with
+   *   `requireEncrypted` (it would refuse to read the result).
+   * @throws {@link DecryptionError} (`ERR_MED_DECRYPT`) for a value that
+   *   cannot be read, unless `continueOnError` is set.
+   * @example
+   * ```ts
+   * await User.decryptAll({ dryRun: true }); // counts, writes nothing
+   * await User.decryptAll({ confirmPlaintext: true, fields: ['phone'] });
+   * ```
+   * @since 2.1.0
+   */
+  decryptAll(options: DecryptAllOptions): Promise<ReencryptResult>;
+  /**
+   * Counts how the stored values are written, per field: plain, in the 1.x
+   * format, or encrypted with which key. Use it to see that no value needs a
+   * key any more before you delete that key, or that nothing is readable. It
+   * only reads, and decrypts nothing: it does not check that the values can
+   * be decrypted, nor the search hashes (`reencryptAll({ dryRun: true })`
+   * does both).
+   *
+   * @example
+   * ```ts
+   * const { fields } = await User.encryptionStatus();
+   * console.log(fields.email); // { plain: 0, v1: 0, keys: { k2: 1200, k1: 3 }, bound: 0 }
+   * ```
+   * @since 2.1.0
+   */
+  encryptionStatus(options?: EncryptionStatusOptions): Promise<EncryptionStatus>;
+  /**
+   * Mongoose's `Model.watch()` with `decrypt: true`: the documents and
+   * changed fields of the events are decrypted. Without it, events stay as
+   * stored, since they are often copied to other systems. Not with
+   * `tenantKeys`. An event that cannot be decrypted is an `error` event, or
+   * rejects `next()`.
+   *
+   * @example
+   * ```ts
+   * const stream = User.watch([], { fullDocument: 'updateLookup', decrypt: true });
+   * stream.on('change', (change) => console.log(change.operationType));
+   * ```
+   * @since 2.1.0
+   */
+  watch(
+    pipeline: Record<string, unknown>[] | undefined,
+    options: { decrypt: boolean; [option: string]: unknown },
+  ): ReturnType<Model<any>['watch']>;
 }
 
 /** One use of the plugin on a schema. */
@@ -625,6 +759,8 @@ function mentions(source: any, path: string): boolean {
   );
 }
 
+const SEARCH_OPTION_NAMES = ['normalize', 'unique', 'prefix', 'suffix'];
+
 function normalizeSearchable(
   searchable: EncryptionOptions['searchable'],
 ): Record<string, SearchableOptions> {
@@ -648,9 +784,9 @@ function normalizeSearchable(
     if (value !== true) {
       // A misspelled option (uniqe, normalise) would silently turn it off.
       for (const name of Object.keys(value)) {
-        if (name !== 'normalize' && name !== 'unique') {
+        if (!SEARCH_OPTION_NAMES.includes(name)) {
           throw new EncryptionConfigError(
-            `Unknown option "${name}" in "searchable.${path}"; the options are: normalize, unique.`,
+            `Unknown option "${name}" in "searchable.${path}"; the options are: ${SEARCH_OPTION_NAMES.join(', ')}.`,
           );
         }
       }
@@ -866,8 +1002,12 @@ function transformWrite(
   let exactMatch = false;
   const instances = instancesFor(model, filter, update);
   checkDeclaredUpdate(instances, update);
+  const paths = isRecord(update)
+    ? Object.values(update).flatMap((part) => (isRecord(part) ? Object.keys(part) : []))
+    : [];
   for (const instance of instances) {
     instance.engine.checkArrayFilters(update, arrayFilters);
+    instance.engine.checkPosition(filter, paths);
     const found: SearchEquality[] = [];
     outFilter = instance.engine.transformFilter(outFilter, found);
     const tenant = instance.engine.tenant;
@@ -1042,6 +1182,113 @@ function skipsDecryption(options: any): boolean {
   return isRecord(options) && options.decrypt === false;
 }
 
+/**
+ * The uses of the plugin for the changed fields of an event. Without the full
+ * document, a base model cannot tell which discriminator the document has.
+ */
+function changedBy(model: any, change: any): Instance[] {
+  if (isRecord(change.fullDocument)) {
+    return instancesFor(model, change.fullDocument);
+  }
+  const changed = Object.keys(change.updateDescription.updatedFields ?? {});
+  const uses = instancesFor(model);
+  for (const path of changed) {
+    const owners = uses.filter(
+      (use) => !['none', 'ancestor'].includes(relate(use.engine.paths.root, path).kind),
+    );
+    if (owners.length > 1) {
+      throw new UnsupportedOperationError(
+        `The changed field "${path}" is encrypted by more than one discriminator. Pass ` +
+          'fullDocument: "updateLookup" to watch(), or watch the model of the discriminator.',
+      );
+    }
+  }
+  return uses;
+}
+
+/** Decrypts the documents and changed fields of a change stream event, where they are. */
+function revealChange(model: any, change: any): any {
+  if (!isRecord(change)) {
+    return change;
+  }
+  for (const document of [change.fullDocument, change.fullDocumentBeforeChange]) {
+    reveal(model, document, undefined, 'watch');
+  }
+  if (isRecord(change.updateDescription)) {
+    const documentId = change.documentKey?._id;
+    const decrypted = listening(DiagnosticChannels.DECRYPT) ? new Set<string>() : undefined;
+    try {
+      for (const instance of changedBy(model, change)) {
+        instance.engine.decryptChange(change.updateDescription, documentId, decrypted);
+      }
+    } catch (error) {
+      publishDecryptError(error, model?.modelName);
+      throw error;
+    }
+    // One event per document: with fullDocument it was published above.
+    if (decrypted && decrypted.size > 0 && !isRecord(change.fullDocument)) {
+      publish(DiagnosticChannels.DECRYPT, {
+        model: model?.modelName,
+        operation: 'watch',
+        documentId,
+        paths: [...decrypted],
+      } satisfies DecryptEvent);
+    }
+  }
+  return change;
+}
+
+/**
+ * Makes a change stream of the driver return decrypted events, however they
+ * are read: `on('change')`, `next()` or `tryNext()`. Mongoose wraps this
+ * stream in its own.
+ */
+function decryptingChangeStream(stream: any, model: any): any {
+  const open = (change: any): any => revealChange(model, change);
+  const emit = stream.emit;
+  stream.emit = function (this: any, event: string, ...args: any[]) {
+    if (event === 'change') {
+      try {
+        args[0] = open(args[0]);
+      } catch (error) {
+        // Not thrown: it would surface inside the driver. An event that
+        // cannot be read must not be dropped silently either.
+        return emit.call(this, 'error', error);
+      }
+    }
+    return emit.call(this, event, ...args);
+  };
+  for (const name of ['next', 'tryNext']) {
+    const read = stream[name];
+    if (typeof read !== 'function') {
+      continue;
+    }
+    stream[name] = function (this: any, callback?: any) {
+      if (typeof callback !== 'function') {
+        return Promise.resolve(read.call(this)).then(open);
+      }
+      return read.call(this, (error: any, change: any) => {
+        if (error) {
+          return callback(error);
+        }
+        let opened: any;
+        try {
+          opened = open(change);
+        } catch (failure) {
+          return callback(failure);
+        }
+        return callback(null, opened);
+      });
+    };
+  }
+  stream.stream = (): never => {
+    throw new UnsupportedOperationError(
+      'stream() of a change stream with "decrypt: true" would return encrypted events. Use on("change") or next().',
+    );
+  };
+  return stream;
+}
+
 type Prepare = (args: any[]) => any[];
 type Finish = (result: any, args: any[]) => any;
 
@@ -1051,7 +1298,7 @@ type Finish = (result: any, args: any[]) => any;
  */
 function handlersFor(
   model: any,
-): Record<string, { prepare?: Prepare; finish?: Finish; cursor?: boolean }> {
+): Record<string, { prepare?: Prepare; finish?: Finish; cursor?: boolean; direct?: boolean }> {
   // Functions that return their result directly: an error is thrown, not
   // returned as a rejected promise.
   const refuse = (message: string): { prepare: Prepare; cursor: true } => ({
@@ -1096,6 +1343,19 @@ function handlersFor(
     checkSort(instances, args[1]);
     return [transformFilter(instances, args[0]), ...args.slice(1)];
   };
+  // A projection can hold conditions of its own: { contacts: { $elemMatch } }.
+  const projected = (options: any, filter: any): any => {
+    const projection = isRecord(options) ? options.projection : undefined;
+    if (!isRecord(projection)) {
+      return options;
+    }
+    let out = projection;
+    for (const instance of instancesFor(model, filter)) {
+      instance.engine.checkPosition(filter, Object.keys(out));
+      out = instance.engine.transformProjection(out, filter);
+    }
+    return out === projection ? options : { ...options, projection: out };
+  };
   // find, findOne, findOneAndDelete: the options (with the projection) come second.
   const read: Prepare = (args) => {
     const [filter, ...rest] = filterOnly(args);
@@ -1103,7 +1363,11 @@ function handlersFor(
       return [filter];
     }
     const { options } = withoutDecryptOption(rest[0]);
-    return [filter, keepTenant(model, keepId(model, options)), ...rest.slice(1)];
+    return [
+      filter,
+      keepTenant(model, keepId(model, projected(options, args[0]))),
+      ...rest.slice(1),
+    ];
   };
   // findOneAndDelete and the other writes always decrypt what they return.
   const refuseNoDecrypt =
@@ -1138,7 +1402,12 @@ function handlersFor(
     (args) => {
       const out = prepare(args);
       return out.length > 2
-        ? [out[0], out[1], keepTenant(model, keepId(model, out[2])), ...out.slice(3)]
+        ? [
+            out[0],
+            out[1],
+            keepTenant(model, keepId(model, projected(out[2], args[0]))),
+            ...out.slice(3),
+          ]
         : out;
     };
   const replace: Prepare = (args) => {
@@ -1165,7 +1434,30 @@ function handlersFor(
       return withoutId(model, reveal(model, result, undefined, operation), options);
     };
 
+  // Opt-in, unlike other reads: an application may copy the events of a
+  // change stream to another store, which must not start to hold plain values
+  // after an update of this package.
+  const wantsPlainEvents = (args: any[]): boolean => isRecord(args[1]) && args[1].decrypt === true;
+
   return {
+    watch: {
+      direct: true,
+      prepare: (args) => {
+        if (args.length < 2) {
+          return args;
+        }
+        const { options } = withoutDecryptOption(args[1]);
+        if (wantsPlainEvents(args) && instancesFor(model).some((each) => each.engine.tenant)) {
+          throw new UnsupportedOperationError(
+            'watch() with "decrypt: true" cannot load the keys of a tenant for each event (tenantKeys). ' +
+              'Await tenantKeys.ready(tenantId) and call Model.decryptFields(change.fullDocument).',
+          );
+        }
+        return [args[0], options, ...args.slice(2)];
+      },
+      finish: (stream, args) =>
+        wantsPlainEvents(args) ? decryptingChangeStream(stream, model) : stream,
+    },
     insertOne: { prepare: (args) => [encryptDocument(model, args[0], true), ...args.slice(1)] },
     insertMany: {
       prepare: (args) => [
@@ -1365,18 +1657,14 @@ function handlersFor(
             decrypted = true;
             engine.inTenantOf(args[1], () => engine.decryptInPlace(relation.node, values, false));
             // The values are parts of documents: remove the hashes in them.
+            const parent = `${field
+              .split('.')
+              .filter((segment: string) => !isPositional(segment))
+              .join('.')}.`;
             for (const leaf of engine.paths.leaves) {
-              if (leaf.searchable && leaf.path.startsWith(`${field}.`)) {
-                const inner = leaf.path.slice(field.length + 1).split('.');
-                for (const value of values) {
-                  let container: any = value;
-                  for (let index = 0; index < inner.length - 1 && isRecord(container); index++) {
-                    container = container[inner[index]];
-                  }
-                  if (isRecord(container)) {
-                    delete container[leaf.searchable.indexKey];
-                  }
-                }
+              if (leaf.searchable && leaf.path.startsWith(parent)) {
+                const inner = leaf.path.slice(parent.length).split('.');
+                removeIndex(values, inner, leaf.searchable.indexKey);
               }
             }
           }
@@ -1587,7 +1875,7 @@ function createProxy(target: any, model: any): any {
           process.nextTick(callback, error);
           return undefined;
         }
-        if (handler.cursor) {
+        if (handler.cursor || handler.direct) {
           throw error;
         }
         return Promise.reject(error);
@@ -2048,7 +2336,7 @@ export function buildEngine(
     // Checked now with a stand-in key, so a broken config fails at startup.
     writesLegacy = new KeyRing({ ...ringOptions, keys: [{ id: 'probe', key: Buffer.alloc(32) }] })
       .writeLegacy;
-    const ringFor = (material: { keys: KeyInput[]; searchKey?: Buffer | string }): KeyRing => {
+    const ringFor = (material: { keys: KeyInput[]; searchKey?: SearchKeyInput }): KeyRing => {
       const ring = new KeyRing({
         ...ringOptions,
         keys: material.keys,
@@ -2109,7 +2397,7 @@ export function buildEngine(
       keys: [{ id: 'probe', key: Buffer.alloc(32) }],
     });
     writesLegacy = probe.writeLegacy;
-    const ringFor = (material: { keys: KeyInput[]; searchKey?: Buffer | string }): KeyRing => {
+    const ringFor = (material: { keys: KeyInput[]; searchKey?: SearchKeyInput }): KeyRing => {
       const ring = new KeyRing({
         ...ringOptions,
         keys: material.keys,
@@ -2248,6 +2536,173 @@ function checkOptionNames(options: object): void {
       `Unknown option "${name}". Check the spelling; the options are: ${[...OPTION_NAMES].join(', ')}.`,
     );
   }
+}
+
+const ownStatics = new WeakSet<object>();
+
+/**
+ * Adds a static that did not exist in 2.0: a schema that has its own static
+ * of this name keeps it, or a minor update would silently replace it.
+ */
+function addStatic(schema: any, name: string, fn: (this: any, ...args: any[]) => unknown): void {
+  const existing = schema.statics[name];
+  if (existing === undefined || ownStatics.has(existing)) {
+    ownStatics.add(fn);
+    schema.static(name, fn);
+  }
+}
+
+/** Checks the options of `decryptAll`; returns the chosen fields, if not all. */
+function checkDecryptAll(model: any, options: DecryptAllOptions): Set<string> | undefined {
+  if (options.confirmPlaintext !== true && options.dryRun !== true) {
+    throw new EncryptionConfigError(
+      'decryptAll() writes readable values to the database. Pass "confirmPlaintext: true" to do ' +
+        'that, or "dryRun: true" to only count.',
+    );
+  }
+  const uses = instancesFor(model);
+  let only: Set<string> | undefined;
+  if (options.fields !== undefined) {
+    if (!Array.isArray(options.fields) || options.fields.length === 0) {
+      throw new EncryptionConfigError('"fields" must be a list of encrypted fields.');
+    }
+    const encrypted = new Set(uses.flatMap((use) => use.engine.paths.leaves.map((l) => l.path)));
+    for (const field of options.fields) {
+      if (!encrypted.has(field)) {
+        // A misspelled field would stay encrypted without anyone noticing.
+        throw new EncryptionConfigError(`"${String(field)}" is not an encrypted field.`);
+      }
+    }
+    only = new Set(options.fields);
+  }
+  const strict = uses.find(
+    (use) =>
+      use.engine.requireEncrypted &&
+      use.engine.paths.leaves.some((leaf) => only === undefined || only.has(leaf.path)),
+  );
+  if (strict && options.dryRun !== true) {
+    throw new EncryptionConfigError(
+      'decryptAll() with "requireEncrypted: true" would leave values the model refuses to read. ' +
+        'Remove "requireEncrypted" first.',
+    );
+  }
+  return only;
+}
+
+/** Documents read and written per round trip by the statics that go through all of them. */
+const DEFAULT_BATCH = 500;
+
+/** The documents of a model as they are stored, for the statics that go through all of them. */
+function storedDocuments(model: any, options: EncryptionStatusOptions): AsyncIterable<any> {
+  const batchSize = options.batchSize ?? DEFAULT_BATCH;
+  if (!Number.isInteger(batchSize) || batchSize < 1) {
+    throw new EncryptionConfigError('"batchSize" must be a positive integer.');
+  }
+  const filter: Record<string, unknown> = { ...(options.filter ?? {}) };
+  // A discriminator shares its collection: only its own documents.
+  const mapping = model.schema.discriminatorMapping;
+  if (mapping && !mapping.isRoot && mapping.key) {
+    filter[mapping.key] = mapping.value;
+  }
+  // In _id order, so that a run can be resumed after lastId.
+  return realCollection(model).find(filter, { batchSize, sort: { _id: 1 } });
+}
+
+/**
+ * Goes through the stored documents of a model and writes what `plan` says
+ * for each: the loop of `reencryptAll` and `decryptAll`.
+ */
+async function rewriteAll(
+  model: any,
+  options: ReencryptOptions,
+  plan: (use: Instance, stored: any) => StoredChange | undefined,
+): Promise<ReencryptResult> {
+  const collection = realCollection(model);
+  const result: ReencryptResult = {
+    scanned: 0,
+    updated: 0,
+    skipped: 0,
+    failed: 0,
+    failedIds: [],
+  };
+  // Written in batches: one round trip (and one wait for the journal) for
+  // many documents instead of one each. In order, so a write that MongoDB
+  // refuses, such as a duplicate, stops the run at that document.
+  const batchSize = options.batchSize ?? DEFAULT_BATCH;
+  let writes: object[] = [];
+  const flush = async (): Promise<void> => {
+    if (writes.length === 0) {
+      return;
+    }
+    const sent = writes;
+    writes = [];
+    const outcome = await collection.bulkWrite(sent, { ordered: true });
+    result.updated += outcome.modifiedCount;
+    result.skipped += sent.length - outcome.modifiedCount;
+  };
+  for await (const stored of storedDocuments(model, options)) {
+    result.scanned++;
+    result.lastId = stored._id;
+    const set: Record<string, unknown> = {};
+    const unset: Record<string, ''> = {};
+    const expected: Record<string, unknown> = {};
+    try {
+      const uses = instancesFor(model, stored);
+      await loadTenantKeys(uses, stored);
+      for (const use of uses) {
+        const change = plan(use, stored);
+        if (change) {
+          Object.assign(set, change.set);
+          Object.assign(unset, change.unset);
+          Object.assign(expected, change.expected);
+        }
+      }
+    } catch (error) {
+      publishDecryptError(error, model.modelName);
+      if (!options.continueOnError || !(error instanceof EncryptionError)) {
+        await flush(); // what was done before this document stays done
+        throw error;
+      }
+      result.failed++;
+      if (result.failedIds.length < 100) {
+        result.failedIds.push(stored._id);
+      }
+      continue;
+    }
+    const update: Record<string, unknown> = {};
+    if (Object.keys(set).length > 0) {
+      update.$set = set;
+    }
+    if (Object.keys(unset).length > 0) {
+      update.$unset = unset;
+    }
+    if (Object.keys(update).length === 0) {
+      continue;
+    }
+    if (options.dryRun) {
+      result.updated++;
+      continue;
+    }
+    // The old values are part of the filter: a document that was changed
+    // in the meantime is left alone and counted as skipped.
+    writes.push({ updateOne: { filter: { _id: stored._id, ...expected }, update } });
+    if (writes.length >= batchSize) {
+      await flush();
+    }
+  }
+  await flush();
+  return result;
+}
+
+function summary(model: any, options: ReencryptOptions, result: ReencryptResult): ReencryptEvent {
+  return {
+    model: model.modelName,
+    scanned: result.scanned,
+    updated: result.updated,
+    skipped: result.skipped,
+    failed: result.failed,
+    dryRun: options.dryRun === true,
+  };
 }
 
 /**
@@ -2451,98 +2906,104 @@ export function mongooseEncryptionDecryption(schema: any, options: EncryptionOpt
     return data;
   });
 
+  const hashesOf = (model: any, path: string, value: unknown, tenantId?: unknown): string[] => {
+    for (const each of instancesFor(model)) {
+      const leaf = each.engine.paths.leaves.find((candidate) => candidate.path === path);
+      if (leaf?.searchable) {
+        const engine = each.engine;
+        // With tenantKeys, each tenant has its own search hashes.
+        return engine.tenant && tenantId !== undefined
+          ? engine.inTenantOf({ [engine.tenant.path]: tenantId }, () =>
+              engine.blindIndexes(leaf, value),
+            )
+          : engine.blindIndexes(leaf, value);
+      }
+    }
+    throw new EncryptionConfigError(`The field "${path}" is not searchable.`);
+  };
+
   schema.static(
     'blindIndex',
     function (this: any, path: string, value: unknown, tenantId?: unknown) {
-      for (const each of instancesFor(this)) {
-        const leaf = each.engine.paths.leaves.find((candidate) => candidate.path === path);
-        if (leaf?.searchable) {
-          const engine = each.engine;
-          // With tenantKeys, each tenant has its own search hashes.
-          return engine.tenant && tenantId !== undefined
-            ? engine.inTenantOf({ [engine.tenant.path]: tenantId }, () =>
-                engine.blindIndex(leaf, value),
-              )
-            : engine.blindIndex(leaf, value);
-        }
-      }
-      throw new EncryptionConfigError(`The field "${path}" is not searchable.`);
+      return hashesOf(this, path, value, tenantId)[0];
+    },
+  );
+
+  addStatic(
+    schema,
+    'blindIndexes',
+    function (this: any, path: string, value: unknown, tenantId?: unknown) {
+      return hashesOf(this, path, value, tenantId);
     },
   );
 
   schema.static(
     'reencryptAll',
-    async function (this: any, reencryptOptions: ReencryptOptions = {}) {
-      const batchSize = reencryptOptions.batchSize ?? 500;
-      if (!Number.isInteger(batchSize) || batchSize < 1) {
-        throw new EncryptionConfigError('"batchSize" must be a positive integer.');
-      }
-      const collection = realCollection(this);
-      const result: ReencryptResult = {
-        scanned: 0,
-        updated: 0,
-        skipped: 0,
-        failed: 0,
-        failedIds: [],
-      };
-      const filter: Record<string, unknown> = { ...(reencryptOptions.filter ?? {}) };
-      // A discriminator shares its collection: only its own documents.
-      const mapping = this.schema.discriminatorMapping;
-      if (mapping && !mapping.isRoot && mapping.key) {
-        filter[mapping.key] = mapping.value;
-      }
-      // In _id order, so that a run can be resumed after lastId.
-      const cursor = collection.find(filter, { batchSize, sort: { _id: 1 } });
-      for await (const stored of cursor) {
-        result.scanned++;
-        result.lastId = stored._id;
-        const set: Record<string, unknown> = {};
-        const expected: Record<string, unknown> = {};
-        try {
-          await loadTenantKeys(instancesFor(this, stored), stored);
-          for (const each of instancesFor(this, stored)) {
-            const changes = each.engine.planReencryption(stored);
-            if (changes) {
-              Object.assign(set, changes.set);
-              Object.assign(expected, changes.expected);
-            }
-          }
-        } catch (error) {
-          publishDecryptError(error, this.modelName);
-          if (!reencryptOptions.continueOnError || !(error instanceof EncryptionError)) {
-            throw error;
-          }
-          result.failed++;
-          if (result.failedIds.length < 100) {
-            result.failedIds.push(stored._id);
-          }
-          continue;
-        }
-        if (Object.keys(set).length === 0) {
-          continue;
-        }
-        if (reencryptOptions.dryRun) {
-          result.updated++;
-          continue;
-        }
-        // The old values are part of the filter: a document that was changed
-        // in the meantime is left alone and counted as skipped.
-        const outcome = await collection.updateOne({ _id: stored._id, ...expected }, { $set: set });
-        if (outcome.modifiedCount > 0) {
-          result.updated++;
-        } else {
-          result.skipped++;
-        }
-      }
-      publish(DiagnosticChannels.REENCRYPT, {
-        model: this.modelName,
-        scanned: result.scanned,
-        updated: result.updated,
-        skipped: result.skipped,
-        failed: result.failed,
-        dryRun: reencryptOptions.dryRun === true,
-      } satisfies ReencryptEvent);
+    async function (this: any, options: ReencryptOptions = {}): Promise<ReencryptResult> {
+      const result = await rewriteAll(this, options, (each, stored) =>
+        each.engine.planReencryption(stored),
+      );
+      publish(DiagnosticChannels.REENCRYPT, summary(this, options, result));
       return result;
+    },
+  );
+
+  addStatic(
+    schema,
+    'decryptAll',
+    async function (this: any, options: DecryptAllOptions = {}): Promise<ReencryptResult> {
+      const only = checkDecryptAll(this, options);
+      const result = await rewriteAll(this, options, (each, stored) =>
+        each.engine.planDecryption(stored, only),
+      );
+      publish(DiagnosticChannels.DECRYPT_ALL, {
+        ...summary(this, options, result),
+        fields: only && [...only],
+      } satisfies DecryptAllEvent);
+      return result;
+    },
+  );
+
+  addStatic(
+    schema,
+    'encryptionStatus',
+    async function (this: any, options: EncryptionStatusOptions = {}): Promise<EncryptionStatus> {
+      const counts = new Map<string, { status: FieldStatus; keys: Map<string, number> }>();
+      const of = (path: string) => {
+        let entry = counts.get(path);
+        if (!entry) {
+          entry = { status: { plain: 0, v1: 0, keys: {}, bound: 0 }, keys: new Map() };
+          counts.set(path, entry);
+        }
+        return entry;
+      };
+      for (const each of instancesFor(this)) {
+        each.engine.paths.leaves.forEach((leaf) => of(leaf.path));
+      }
+      let scanned = 0;
+      for await (const stored of storedDocuments(this, options)) {
+        scanned++;
+        for (const each of instancesFor(this, stored)) {
+          each.engine.inspect(stored, (path, form) => {
+            const { status, keys } = of(path);
+            if (form.keyId !== undefined) {
+              keys.set(form.keyId, (keys.get(form.keyId) ?? 0) + 1);
+              status.bound += form.bound ? 1 : 0;
+            } else {
+              status[form.v1 ? 'v1' : 'plain']++;
+            }
+          });
+        }
+      }
+      // Key ids come from stored data: a Map and fromEntries keep one named
+      // "__proto__" an ordinary entry.
+      const fields = Object.fromEntries(
+        [...counts].map(([path, { status, keys }]) => [
+          path,
+          { ...status, keys: Object.fromEntries(keys) },
+        ]),
+      );
+      return { scanned, fields };
     },
   );
 

@@ -149,8 +149,8 @@ key.
 - Key provider behavior: it fails closed (no keys loaded → reads and writes
   of encrypted fields throw `KeysUnavailableError`, nothing is stored
   unencrypted); a failed or invalid refresh keeps the previous keys; every
-  user of the provider checks a new key set before it is used; the search
-  key cannot change while running; a `load` that hangs times out
+  user of the provider checks a new key set before it is used; a load that
+  drops the search key in use is refused; a `load` that hangs times out
   (`loadTimeout`); refresh errors are reported without
   their text (`MED_KEY001`) unless `onError` is given. The keys are in
   process memory once loaded, as with `keys`: a KMS keeps the master key
@@ -162,6 +162,20 @@ key.
   instances, deploy the new key as decrypt-only (last in `keys`) everywhere
   before making it the encryption key (first), so no instance meets a value
   it cannot read.
+- `prefix` and `suffix` of a searchable field reveal which documents share
+  that part of the value ([details](QUERYING.md#searching-by-the-start-or-end-of-a-value)).
+  They are off by default.
+- `Model.watch()` returns stored, encrypted values unless `decrypt: true` is
+  passed: change streams often feed other systems.
+- A leaked search key lets its holder test guesses against the stored hashes
+  (is this email in the database?), not decrypt values. Replace it with
+  `searchKey: [newKey, oldKey]` and `reencryptAll()`
+  ([steps](QUERYING.md#changing-the-search-key)).
+- `Model.decryptAll()` writes readable values. MongoDB's oplog and every
+  later backup hold them too. It runs only with `confirmPlaintext: true` and
+  publishes `DiagnosticChannels.DECRYPT_ALL` for your audit log. Whoever can
+  call it already has the keys in process; it gives no access that
+  `find()` does not.
 - Losing every key that encrypted a value means losing the value. Back up
   keys separately from the database.
 - With `encryptAllExcept`, mistakes fail safe: a forgotten or new field is

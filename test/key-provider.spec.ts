@@ -2,7 +2,7 @@
  * `createKeyProvider`: keys loaded at run time and refreshed. The properties
  * that matter for security: it fails closed (no keys, no reads or writes),
  * a failed or bad refresh never replaces working keys, and the search key
- * cannot silently change.
+ * cannot silently change (changing it on purpose: search-key-rotation.spec.ts).
  */
 import mongoose, { Schema } from 'mongoose';
 import {
@@ -159,7 +159,7 @@ describe('createKeyProvider', () => {
     expect((await stored(User, doc._id)).ssn).toMatch(/^med2\.k1\./);
   });
 
-  test('the search key comes from the provider and cannot change while running', async () => {
+  test('the search key comes from the provider and cannot be replaced while running', async () => {
     let material: any = { keys: [K1], searchKey: SEARCH_KEY };
     const keyProvider = provider({ load: () => material, onError: () => undefined });
     await keyProvider.ready();

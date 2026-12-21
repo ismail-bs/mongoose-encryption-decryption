@@ -256,13 +256,13 @@ describe('core flows (found by review)', () => {
     const doc = await M.create({ email: 'a@x' });
     await driver(M).updateOne({ _id: doc._id }, { $unset: { email__bidx: '' } });
     const proto = (mongoose.mongo as any).Collection.prototype;
-    const original = proto.updateOne;
-    const spy = vi.spyOn(proto, 'updateOne').mockImplementationOnce(async function (
+    const original = proto.bulkWrite;
+    const spy = vi.spyOn(proto, 'bulkWrite').mockImplementationOnce(async function (
       this: any,
       ...args: any[]
     ) {
       // The application changes the document between the read and the write.
-      await original.call(this, { _id: doc._id }, { $set: M.encryptFields({ email: 'b@x' }) });
+      await driver(M).updateOne({ _id: doc._id }, { $set: M.encryptFields({ email: 'b@x' }) });
       return original.apply(this, args);
     });
     try {

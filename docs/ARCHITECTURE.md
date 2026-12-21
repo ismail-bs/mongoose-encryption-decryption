@@ -153,6 +153,12 @@ changed one is edited in place, with its date.
 - [ADR 0013: Audit events and a key CLI](#adr-0013)
 - [ADR 0014: Keys per tenant (`tenantKeys`)](#adr-0014)
 - [ADR 0015: Read audit event and `decrypt: false`](#adr-0015)
+- [ADR 0016: Changing the search key](#adr-0016)
+- [ADR 0017: `decryptAll()`](#adr-0017)
+- [ADR 0018: Searchable fields inside arrays](#adr-0018)
+- [ADR 0019: `encryptionStatus()`](#adr-0019)
+- [ADR 0020: Searching by the start or end of a value](#adr-0020)
+- [ADR 0021: Decrypted change streams](#adr-0021)
 
 <a id="adr-0001"></a>
 
@@ -454,8 +460,9 @@ without a restart, had to write that plumbing themselves.
   key for searchable fields are rejected). A failed or rejected refresh keeps
   the previous set and is reported to `onError`, or as warning `MED_KEY001`
   without the error text.
-- The search key cannot change while running (all stored hashes depend on
-  it); leaving it out of a later load keeps the loaded one.
+- A load that drops the search key in use is refused (all stored hashes
+  depend on it); it changes through a list ([ADR 0016](#adr-0016)). Leaving
+  it out of a later load keeps the loaded one.
 - The engine reads its key ring through a function and rebuilds it when the
   provider's version changes, so models created before the first load work.
 - The refresh timer is `unref()`ed; `close()` stops it. `refreshInterval`
@@ -708,3 +715,169 @@ user code inside the read path; the channel is what ADR 0013 already chose.
 Volume: an application that reads many documents and subscribes gets many
 events; filter in the subscriber. Results of `decrypt: false` written back
 with `create`/`insertMany` would be encrypted twice; documented.
+
+<a id="adr-0016"></a>
+
+### ADR 0016: Changing the search key
+
+Status: accepted (2.1.0). Date: 2026-12-21.
+
+#### Context
+Encryption keys rotate without downtime (each value names its key). The
+search key did not: after changing it, searches missed every document until
+`reencryptAll()` had rebuilt all hashes.
+
+#### Decision
+`searchKey` also takes a list. The first key makes hashes; filters look for
+the hashes of all keys. `reencryptAll()` needed no change: it rebuilds every
+hash that is not the first key's. With one key, the filters sent are exactly
+those of 2.0. A key provider accepts a new list only if the key that was
+making hashes is still in it.
+
+#### Options
+A key id stored with each hash: a new stored format, and queries would still
+need every key. A second hash field during the change: more indexes and a
+migration of its own. Both rejected.
+
+#### Trade-offs
+A unique index cannot see a duplicate across two keys; it surfaces as
+`E11000` in `reencryptAll()`. Documented, with stopping writes as the way to
+avoid it. `$in` with one hash per key costs a little more per query while the
+list has several keys.
+
+<a id="adr-0017"></a>
+
+### ADR 0017: `decryptAll()`
+
+Status: accepted (2.1.0). Date: 2026-12-21.
+
+#### Context
+There was no supported way to stop encrypting a field or to leave the
+package; users had to write a script that touches every sensitive value.
+
+#### Decision
+`Model.decryptAll({ confirmPlaintext: true, fields? })`: the same loop as
+`reencryptAll()` (batches in `_id` order, the old value in the write's
+filter, `dryRun`, resume, `continueOnError`), writing plain values with their
+type and removing the hashes. It is refused without the confirmation, for a
+field that is not encrypted, and with `requireEncrypted`. It publishes
+`DiagnosticChannels.DECRYPT_ALL`. New statics do not replace a static of the
+same name that the schema already has.
+
+#### Options
+A documented script only: every user would repeat the hard parts (types,
+bound values, tenants, concurrent changes). An option that makes the plugin
+write plain values while running: a configuration mistake away from storing
+everything readable; rejected.
+
+#### Trade-offs
+Writes have to stop during the last run, since the plugin keeps encrypting. A
+plain value that itself looks like an encrypted one (`med2.…`) fails to read
+in a second run.
+
+<a id="adr-0018"></a>
+
+### ADR 0018: Searchable fields inside arrays
+
+Status: accepted (2.1.0). Date: 2026-12-21. Extends [ADR 0008](#adr-0008).
+
+#### Context
+Fields of subdocuments in an array (`contacts.phone`) could be encrypted but
+not searched.
+
+#### Decision
+The hash is stored in the element, next to the value, as at the top level.
+MongoDB's multikey index and its rules for conditions on arrays then apply to
+the hashes unchanged, and positional updates write value and hash together.
+`unique` and upserts filtered by such a field are refused.
+
+#### Options
+For fields of subdocuments, one array of hashes per document: it would have to
+follow every update, and `$elemMatch` could not work. Rejected.
+
+#### Arrays of values
+Elements of `tags: [String]` have no place for a hash, so these fields do have
+a parallel array, `tags__bidx`, with `null` for `null` elements. It stays in
+step because each allowed operator does the same to both arrays (`$push` with
+`$position` and `$slice`, `$pop`, positions), and the operators that choose
+elements by value (`$pull`, `$addToSet`) or order them (`$sort`) were already
+refused. `reencryptAll()` compares and repairs the whole array. After
+`$unwind`, every row still has all hashes, so a `$match` there is refused.
+So is `$` with a filter on such an array: MongoDB takes the position from the
+hashes, and for a document written before the field was searchable that can be
+another element, whose value the update would overwrite.
+
+#### Trade-offs
+The same as for every blind index: equal values can be linked, here also
+between elements of one document.
+
+<a id="adr-0019"></a>
+
+### ADR 0019: `encryptionStatus()`
+
+Status: accepted (2.1.0). Date: 2026-12-21.
+
+#### Context
+Deleting a key is final. Nothing showed whether a stored value still needed it,
+or whether plain values were left, except a `reencryptAll({ dryRun: true })`
+total without fields or keys.
+
+#### Decision
+A read-only static that counts values per field and form. Every value of the
+version 2 format names its key, so nothing is decrypted and no key is loaded:
+values of deleted keys and shredded tenants are counted too.
+
+#### Trade-offs
+It does not prove that a value can be decrypted, and it does not check the
+search hashes; the dry run of `reencryptAll()` does both. A plain text that
+looks like an encrypted value counts as one.
+
+<a id="adr-0020"></a>
+
+### ADR 0020: Searching by the start or end of a value
+
+Status: accepted (2.1.0). Date: 2026-12-21. Extends [ADR 0008](#adr-0008).
+
+#### Context
+Finding a record by the last digits of a number or the first letters of a name
+is common in support tools, and impossible with a hash of the whole value.
+
+#### Decision
+Opt-in per field and length (`prefix`, `suffix`): one more HMAC per length,
+stored with the hash of the whole value as an array in `<field>__bidx`, so the
+index and every write path stay the same. The input of a part's hash has a
+zero byte where that of a whole value has its type byte, so the two can never
+be equal. Queries keep MongoDB's syntax: exactly anchored literal patterns are
+rewritten, every other pattern is refused with the lengths that work. At least
+3 characters.
+
+#### Options
+All n-grams (search anywhere in the value): enough hashes to rebuild short
+values by their overlaps; rejected. A query API of its own: one more thing to
+learn, and Mongoose's `strictQuery` can drop unknown conditions; rejected.
+
+#### Trade-offs
+Reveals which documents share a part; short parts have few possible values.
+Documented, never the default.
+
+<a id="adr-0021"></a>
+
+### ADR 0021: Decrypted change streams
+
+Status: accepted (2.1.0). Date: 2026-12-21.
+
+#### Context
+Events of `Model.watch()` hold stored values. Applications had to call
+`decryptFields()`, which does not cover `updateDescription`.
+
+#### Decision
+`watch(pipeline, { decrypt: true })` decrypts `fullDocument`,
+`fullDocumentBeforeChange` and the changed fields, and removes the hashes.
+Opt-in, unlike other reads: consumers often copy events elsewhere, and plain
+values must not start to appear there after a minor update. An event that
+cannot be decrypted is an error, also one of a base model whose field two
+discriminators encrypt differently, without `fullDocument` to tell them apart.
+
+#### Trade-offs
+Not with `tenantKeys`: keys load asynchronously, per tenant, and an update
+event without `fullDocument` does not name its tenant.

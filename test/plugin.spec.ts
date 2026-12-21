@@ -1515,15 +1515,20 @@ describe('configuration', () => {
     expect(
       build(
         { a: [String] },
-        { fields: ['a'], keys: KEYS, searchKey: SEARCH_KEY, searchable: ['a'] },
+        { fields: ['a'], keys: KEYS, searchKey: SEARCH_KEY, searchable: { a: { unique: true } } },
       ),
-    ).toThrow(/inside arrays/);
+    ).toThrow(/cannot be unique: it is inside an array/);
     expect(
       build(
         { list: [{ a: String }] },
-        { fields: ['list.a'], keys: KEYS, searchKey: SEARCH_KEY, searchable: ['list.a'] },
+        {
+          fields: ['list.a'],
+          keys: KEYS,
+          searchKey: SEARCH_KEY,
+          searchable: { 'list.a': { unique: true } },
+        },
       ),
-    ).toThrow(/inside arrays/);
+    ).toThrow(/cannot be unique: it is inside an array/);
   });
 
   test('accepts fields that are not declared when the schema is not strict', () => {
