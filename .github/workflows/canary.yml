@@ -1,0 +1,56 @@
+# Early warning: the tests against what is not released yet (the next Node.js,
+# Mongoose from its main branch) and against tools' newest behavior. A red run
+# here blocks nothing; it says what will need work before users meet it.
+name: canary
+
+on:
+  schedule:
+    - cron: '41 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Next Node.js, node: 27-nightly, mongoose: mongoose@9 }
+          - { name: Next Mongoose, node: 24, mongoose: 'github:Automattic/mongoose' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: ./.github/actions/mongodb
+        with:
+          version: '9.0'
+      # node:27 may not bring yarn; use the version package.json names.
+      - run: command -v yarn >/dev/null || npm install -g yarn@1.22.22
+      - run: yarn install --frozen-lockfile --ignore-scripts --ignore-engines
+      - run: npm install --no-save --no-package-lock --ignore-scripts "$MONGOOSE"
+        env:
+          MONGOOSE: ${{ matrix.mongoose }}
+      - run: npx vitest run
+        env:
+          MED_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/med_test?directConnection=true
+
+  runtimes:
+    name: Newest runtimes and bundlers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: npm run build
+      - run: node scripts/runtimes.mjs --all

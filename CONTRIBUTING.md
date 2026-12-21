@@ -80,8 +80,8 @@ changes (`npx changeset`). Fill in the PR template checklist.
 
 CI on a pull request tests the edges of the support range: every Mongoose
 line on the oldest and the newest Node.js, and the oldest and newest MongoDB
-(18 checks). Pushes to `main` and release branches, a weekly run and a manual
-run ("Run workflow" on the `ci` workflow) test every combination (41 checks),
+(20 checks). Pushes to `main` and release branches, a weekly run and a manual
+run ("Run workflow" on the `ci` workflow) test every combination (43 checks),
 so nothing is released without the full matrix.
 
 The tests run with Vitest 4, which needs Node.js 20 or newer. The package
@@ -89,3 +89,11 @@ still supports Node.js 18, so the Node.js 18 jobs (in CI and in
 `npm run test:matrix`) install Vitest 3 instead and run the same tests and
 configuration with it. Keep tests compatible with both until Node.js 18
 support is dropped.
+
+Every tool loads a CommonJS package in its own way, so CI also packs the
+package and loads it in Bun, Deno, Next.js 14 to 16, webpack, Rspack, Rollup,
+Vite, esbuild, Jest and Vitest (`node scripts/runtimes.mjs`, no database
+needed). One job runs the tests that need no database, and some of these
+tools, on Windows. The weekly `canary` workflow runs the tests on the next Node.js and
+on Mongoose's main branch; a red run there is an early warning and blocks
+nothing.
