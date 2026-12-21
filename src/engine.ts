@@ -18,6 +18,7 @@ import { documentBinding, hideKeys, KeyRing, ValueForm, valueForm } from './cryp
 import { noteDecryptError } from './diagnostics';
 import { DecryptionError, UnsupportedOperationError } from './errors';
 import {
+  BLIND_INDEX_SUFFIX,
   CompiledPaths,
   fromMap,
   isPlainObject,
@@ -191,6 +192,13 @@ function indexPathOf(path: string, leaf: Leaf): string {
 
 /** What is stored for a searchable value: its hash, or several in an array. */
 type StoredHash = string | (string | null)[];
+
+/** Whether a value has the form of a stored hash: HMAC-SHA-256 as base64url, or an array of them. */
+function isHash(value: unknown): boolean {
+  return Array.isArray(value)
+    ? value.some(isHash) && value.every((item) => item === null || isHash(item))
+    : typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
+}
 
 function sameHash(a: unknown, b: StoredHash): boolean {
   return Array.isArray(b)
@@ -639,7 +647,7 @@ export class Engine {
    * (`updateDescription`), and removes the search hashes among them.
    */
   decryptChange(description: any, documentId: unknown, decrypted?: Set<string>): void {
-    const isHash = (path: unknown): boolean => {
+    const isHashPath = (path: unknown): boolean => {
       const clean = String(path)
         .split('.')
         .filter((segment) => !isPositional(segment))
@@ -649,7 +657,7 @@ export class Engine {
     const updated = description.updatedFields;
     if (isRecord(updated)) {
       for (const [path, value] of Object.entries(updated)) {
-        if (isHash(path)) {
+        if (isHashPath(path)) {
           delete updated[path];
           continue;
         }
@@ -678,12 +686,12 @@ export class Engine {
     }
     if (Array.isArray(description.removedFields)) {
       description.removedFields = description.removedFields.filter(
-        (path: unknown) => !isHash(path),
+        (path: unknown) => !isHashPath(path),
       );
     }
     if (Array.isArray(description.truncatedArrays)) {
       description.truncatedArrays = description.truncatedArrays.filter(
-        (entry: any) => !isHash(entry?.field),
+        (entry: any) => !isHashPath(entry?.field),
       );
     }
   }
@@ -1998,8 +2006,12 @@ export class Engine {
         } else if (current !== undefined && current !== null) {
           reveal(leaf, current, path);
         }
-        if (leaf.searchable && value[leaf.searchable.indexKey] !== undefined) {
-          unset[prefix + leaf.searchable.indexKey] = '';
+        // Also the hash of a field that was searchable once and is not now;
+        // then only what looks like one, not a field the application named so.
+        const indexKey = key + BLIND_INDEX_SUFFIX;
+        const hash = value[indexKey];
+        if (leaf.searchable ? hash !== undefined : isHash(hash)) {
+          unset[prefix + indexKey] = '';
           // Only while the document still has the value looked at here: one
           // that was changed meanwhile has a hash of its own to keep.
           expected[path] = current ?? null;

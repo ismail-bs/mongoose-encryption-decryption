@@ -5,11 +5,12 @@
 ![types: included](https://img.shields.io/badge/types-included-blue.svg)
 [![license: MIT](https://img.shields.io/npm/l/mongoose-encryption-decryption.svg)](LICENSE)
 
-**Field-level encryption for Mongoose.** A Mongoose plugin that encrypts fields with AES-256-GCM before they reach MongoDB, decrypts them when you read them, and lets you query them for equality. Needs no MongoDB Enterprise or Atlas-only features (it works on MongoDB Community), no driver add-ons and no runtime dependencies.
+**Field-level encryption for Mongoose.** A Mongoose plugin that encrypts fields with AES-256-GCM before they reach MongoDB, decrypts them when you read them, and lets you search them. Needs no MongoDB Enterprise or Atlas-only features (it works on MongoDB Community), no driver add-ons and no runtime dependencies.
 
 - Encrypt chosen fields, or everything except a few: nested objects, arrays, numbers, dates, any type
 - Key rotation with `reencryptAll()`; keys from AWS KMS, Google Cloud KMS, Azure Key Vault or Vault, refreshed without a restart
-- Searchable encrypted fields (blind index), tamper detection, optional binding of each value to its document, and audit events for reads and failures
+- Searchable encrypted fields (blind index): whole values, inside arrays, and optionally by their start or end, such as the last 4 digits
+- Tamper detection, optional binding of each value to its document, and audit events for reads and failures
 - Keys per customer for multi-tenant apps: delete one tenant's key and all of its data is unreadable, backups included (crypto-shredding)
 - Every Mongoose read and write method, including `updateMany`, `bulkWrite`, `lean()`, `populate` and `aggregate` (change streams on request); Mongoose 6.6–9, Node.js 18+, TypeScript types included
 - Drop-in upgrade from 1.x: reads the 1.2.x format and, by default, still writes it (rollback-safe)
@@ -21,9 +22,9 @@ npm install mongoose-encryption-decryption
 ## Contents
 
 - **Start:** [Quick start](#quick-start) · [Keys](#keys) · [Migrating from v1](#migrating-from-v1)
-- **Encrypt:** [Fields in Mongoose](#encrypt-fields-in-mongoose) · [Everything except a few fields](#encrypt-everything-except-a-few-fields) · [Lock values to their document](#lock-values-to-their-document) · [Supported Mongoose methods](#supported-mongoose-methods) · [Querying encrypted fields](#querying-encrypted-fields)
-- **Keys and operations:** [Key rotation](#key-rotation) · [Keys from a KMS or vault](#keys-from-a-kms-or-vault) · [Keys per customer (multi-tenant)](#keys-per-customer-multi-tenant-crypto-shredding) · [Outside Mongoose](#encrypt-and-decrypt-outside-mongoose) · [Audit and monitoring](#audit-and-monitoring) · [Read values as stored](#read-values-as-stored-decrypt-false) · [Change streams](#change-streams) · [NestJS](#nestjs)
-- **Reference:** [Limitations](#limitations) · [Options](#options) · [Errors](#errors) · [Security](#security) · [Supported versions](#supported-versions) · [Performance](#performance)
+- **Encrypt:** [Fields in Mongoose](#encrypt-fields-in-mongoose) · [Everything except a few fields](#encrypt-everything-except-a-few-fields) · [Lock values to their document](#lock-values-to-their-document) · [Supported Mongoose methods](#supported-mongoose-methods) · [Querying encrypted fields](#querying-encrypted-fields) · [Search by start or end](#search-by-the-start-or-end-of-a-value)
+- **Keys and operations:** [Key rotation](#key-rotation) · [Encryption status](#see-how-stored-values-are-encrypted) · [Change the search key](#change-the-search-key) · [Stop encrypting a field](#stop-encrypting-a-field) · [Keys from a KMS or vault](#keys-from-a-kms-or-vault) · [Keys per customer (multi-tenant)](#keys-per-customer-multi-tenant-crypto-shredding) · [Outside Mongoose](#encrypt-and-decrypt-outside-mongoose) · [Audit and monitoring](#audit-and-monitoring) · [Read values as stored](#read-values-as-stored-decrypt-false) · [Change streams](#change-streams) · [NestJS](#nestjs)
+- **Reference:** [Limitations](#limitations) · [Options](#options) · [Errors](#errors) · [Security](#security) · [Checklist for production](#checklist-for-production) · [Supported versions](#supported-versions) · [Performance](#performance)
 - **Choosing:** [Comparison with other plugins and CSFLE](#compared-with-mongoose-encryption-mongoose-field-encryption-and-mongodb-csfle) · [Why this package / when not to use it](#why-this-package--when-not-to-use-it) · [FAQ](#faq)
 
 ## Quick start
@@ -108,7 +109,18 @@ patientSchema.plugin(mongooseEncryptionDecryption, {
 });
 ```
 
-Never encrypted: `_id` (at every level), the version key, the discriminator key and the timestamps. Keep readable the fields you filter, sort, index or populate by; using an encrypted one for that fails loudly (one exception: a `$match` after a stage that reshapes documents is not checked and simply matches nothing). Safety checks: a typo in the list throws at startup, a schema that is not strict is refused (undeclared fields could not be known), and a discriminator that adds fields without covering them throws. Subdocuments with embedded discriminators or a non-strict schema, schemas that contain themselves, `Map` fields and arrays of arrays must be listed as readable (or use `fields`); otherwise startup fails with a message saying so. A write of a field the schema does not declare (with `{ strict: false }`, through `Model.collection`, or in the field cipher) throws `UnsupportedOperationError`, since it would be stored readable.
+**Never encrypted:** `_id` (at every level), the version key, the discriminator key and the timestamps.
+
+**Keep readable** the fields you filter, sort, index or populate by. Using an encrypted one for that throws an error. One exception: a `$match` after a stage that reshapes documents is not checked and simply matches nothing.
+
+**Startup stops with an error for:**
+
+- a typo in the list
+- a schema that is not strict (undeclared fields could not be known)
+- a discriminator that adds fields without covering them
+- fields that cannot be encrypted and are not listed as readable: `Map` fields, arrays of arrays, schemas that contain themselves, and subdocuments with embedded discriminators or a schema that is not strict
+
+**Writing a field the schema does not declare** throws `UnsupportedOperationError`, since it would be stored readable. This covers `{ strict: false }`, `Model.collection` and the field cipher.
 
 ### Lock values to their document
 
@@ -126,18 +138,41 @@ accountSchema.plugin(mongooseEncryptionDecryption, {
 });
 ```
 
-To bind only some fields, add the plugin twice: once for the bound fields with `bindToDocument: true`, once for the others (same `keys`). Bound values are stored as `med2d.<key id>.…`. They can be written where the `_id` is known: `create`, `save`, `insertMany`, `bulkWrite` inserts, and updates or replaces filtered by `{ _id }`. `updateMany` with another filter and upserts without `_id` throw `UnsupportedOperationError` for bound fields. Reads need `_id` (a projection without it gets it added and removed again); `distinct` on a bound field and aggregations that drop `_id` throw. Existing unbound values stay readable with `true`; `reencryptAll()` binds them; then `'require'` rejects unbound encrypted values (add `requireEncrypted: true` to also reject plain text written in their place). Needs the v2 format.
+- **Format:** bound values are stored as `med2d.<key id>.…`. This needs the v2 format.
+- **Writes** work where the `_id` is known: `create`, `save`, `insertMany`, `bulkWrite` inserts, and updates or replaces filtered by `{ _id }`. `updateMany` with another filter and upserts without `_id` throw `UnsupportedOperationError` for bound fields.
+- **Reads** need the `_id`. A projection without it gets it added and removed again; `distinct` on a bound field and aggregations that drop `_id` throw.
+- **Existing data:** with `true`, unbound values stay readable, and `reencryptAll()` binds them. After that, `'require'` rejects encrypted values that are not bound. Add `requireEncrypted: true` to also reject plain text.
+- **Only some fields:** add the plugin twice with the same `keys`, once for the bound fields with `bindToDocument: true` and once for the others.
 
 ## Supported Mongoose methods
 
-| | |
+| Area | Supported |
 | --- | --- |
 | Writing | `save`, `create`, `insertMany`, `updateOne`, `updateMany`, `findOneAndUpdate`, `findByIdAndUpdate`, `replaceOne`, `findOneAndReplace`, `bulkWrite`, `bulkSave`, `document.updateOne`, and the same calls on `Model.collection`; on Mongoose 6 also `update`, `remove` and `Model.collection.insert/update/remove` |
 | Update operators | `$set`, `$setOnInsert`, `$unset`, `$push` (with `$each`, `$position`, `$slice`), `$addToSet` / `$pull` on arrays of subdocuments, positional paths (`a.0.b`, `a.$.b`, `a.$[].b`, `a.$[x].b`), upserts |
 | Reading | `find`, `findOne`, `findById`, `findOneAndUpdate`, `findOneAndDelete`, `findOneAndReplace`, with or without `lean()`, `populate`, cursors and streams, `aggregate` and its cursors, `distinct` |
 | Schema features | nested paths, subdocuments, arrays of subdocuments, arrays of values, `Mixed`, discriminators, setters, validators, defaults, aliases, virtuals, timestamps, `select: false`, sessions and transactions |
 
-Operations that cannot work on encrypted values throw `UnsupportedOperationError` instead of silently doing the wrong thing: `$inc`, `$mul`, `$min`, `$max`, `$rename`, `$pull`/`$addToSet` by an encrypted value, pipeline updates that write an encrypted field, sorting or grouping by an encrypted field, `arrayFilters` and `$push`/`$sort` on one, indexes on one, the legacy `initializeOrderedBulkOp()` / `initializeUnorderedBulkOp()` API (use `bulkWrite`), older driver methods (`findAndModify`, `findAndRemove`, `mapReduce`), and `connection.bulkWrite()` (Mongoose 8.9+, which sends past the model: use `Model.bulkWrite`). Not covered: access that bypasses the model (`connection.db.collection(…)`, `connection.collection(name)`, `connection.client.bulkWrite()`, the shell, other apps), objects with their own `toBSON()` passed to `Model.collection` (only Mongoose documents are converted), change streams without [`decrypt: true`](#change-streams) (or decrypt with `Model.decryptFields(doc)`; `Model.hydrate()` does not decrypt, so pass `Model.decryptFields(raw)` to `Model.hydrate()`), `$merge`/`$out`, documents joined by `$lookup` (also decrypt with `Model.decryptFields`), and fields that a later aggregation stage renamed. Full list: [docs/QUERYING.md](docs/QUERYING.md).
+**These throw `UnsupportedOperationError`** on an encrypted field, instead of silently doing the wrong thing:
+
+- calculating: `$inc`, `$mul`, `$min`, `$max`
+- `$rename`, and `$pull` or `$addToSet` by an encrypted value
+- update pipelines that write the field
+- sorting, grouping, `arrayFilters` and `$push` with `$sort` by the field
+- an index on the field (use [`searchable`](#querying-encrypted-fields))
+- older APIs: `initializeOrderedBulkOp()`, `initializeUnorderedBulkOp()`, `findAndModify`, `findAndRemove`, `mapReduce` (use `bulkWrite` and the methods above)
+- `connection.bulkWrite()` of Mongoose 8.9+ (use `Model.bulkWrite`)
+
+**These are not covered**, and give no error:
+
+- access around the model: `connection.db.collection(…)`, `connection.collection(name)`, `connection.client.bulkWrite()`, the shell, other apps
+- documents joined by `$lookup`, and fields that a later aggregation stage renamed
+- what `$merge` and `$out` write
+- change streams without [`decrypt: true`](#change-streams)
+- `Model.hydrate()`: pass it `Model.decryptFields(raw)`
+- objects with their own `toBSON()` passed to `Model.collection` (Mongoose documents are fine)
+
+`Model.decryptFields(doc)` decrypts a document you got one of these ways. Full list: [docs/QUERYING.md](docs/QUERYING.md).
 
 ## Querying encrypted fields
 
@@ -163,7 +198,19 @@ await Customer.findOne({ email: 'Ada@Example.com' });
 await Customer.find({ email: { $in: ['a@example.com', 'b@example.com'] } });
 ```
 
-Supported: equality, `$eq`, `$ne`, `$in`, `$nin`, `null`, `$exists`, inside `$and`/`$or`/`$nor`, and leading `$match` stages of an aggregation. Since 2.1.0 also inside arrays: `{ 'contacts.phone': '…' }` with `$elemMatch`, and `{ tags: 'vip' }` or `$all` for `tags: [String]`. Not possible on encrypted data: ranges, `$regex`, sorting. A blind index reveals which documents share a value; do not use it on low-cardinality fields (yes/no, a handful of statuses). Details and trade-offs: [docs/QUERYING.md](docs/QUERYING.md).
+| You can search by | Example |
+| --- | --- |
+| the exact value | `{ email: 'a@example.com' }`, `$eq`, `$ne`, `$in`, `$nin` |
+| no value | `{ email: null }`, `$exists` |
+| a field in a list of objects (2.1.0) | `{ 'contacts.phone': '…' }`, `$elemMatch` |
+| a value in a list (2.1.0) | `{ tags: 'vip' }`, `$all` |
+| the start or end, if turned on (2.1.0) | `{ phone: /5678$/ }`, see [below](#search-by-the-start-or-end-of-a-value) |
+
+This also works inside `$and`, `$or` and `$nor`, and in `$match` stages at the start of an aggregation.
+
+**Not possible:** ranges (`$gt`, `$lt`), sorting, and any other pattern.
+
+**Good to know:** a blind index reveals which documents share a value. Do not use it for fields with few possible values (yes/no, a handful of statuses). Details: [docs/QUERYING.md](docs/QUERYING.md).
 
 ### Search by the start or end of a value
 
@@ -214,7 +261,14 @@ console.log(await Account.reencryptAll({ batchSize: 500 })); // { scanned, updat
 
 **Several app instances?** Rotate in two deploys, or old instances cannot read what new ones write during the rollout (they fail with `DecryptionError`, never with wrong data): first add the new key **last** everywhere (it only decrypts), then, once every instance has it, move it **first** (it encrypts) and run `reencryptAll()`. The same applies to a `keyProvider`: instances refresh at different times.
 
-`reencryptAll()` is safe while the app is live: a document that changes during the rewrite is skipped (counted in `skipped`); run it again until `updated` and `skipped` are `0`, then remove the old key. A document that cannot be read stops the run with its error; pass `continueOnError: true` to count it in `failed` (its `_id` in `failedIds`) and go on. To resume a large run, pass `filter: { _id: { $gt: lastId } }` with the `lastId` it returned. To change `searchKey`, see [docs/QUERYING.md](docs/QUERYING.md#changing-the-search-key). Key management guidance: [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md).
+**About `reencryptAll()`:**
+
+- **It is safe while the app is live.** A document that changes during the run is skipped and counted in `skipped`.
+- **Run it again** until `updated` and `skipped` are `0`. Then remove the old key.
+- **Unreadable documents** stop the run with an error. Pass `continueOnError: true` to count them in `failed` (with their `_id` in `failedIds`) and go on.
+- **To resume a large run,** pass `filter: { _id: { $gt: lastId } }` with the `lastId` it returned.
+
+Key management guidance: [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md).
 
 ### See how stored values are encrypted
 
@@ -337,11 +391,17 @@ const acme = await Customer.find({ tenantId: 'acme' }); // decrypted with acme's
 
 How it works:
 
-- **Writes** take the tenant from the document (`create`, `save`, `insertMany`) or from the filter (`updateOne({ tenantId: 'acme', … })`, `updateMany`). An update without the tenant in its filter cannot write an encrypted field, nor can an update with a collation (a case-insensitive collation could match another tenant's documents); updates that write encrypted fields are sent with an exact collation, so a default collation on the collection cannot widen the match either. `document.updateOne()` filters by `_id` only, so it cannot write encrypted fields here: use `save()` or `Model.updateOne({ _id, tenantId }, …)`. The tenant field cannot be changed by an update; replace the document to move it. `bulkSave()` of loaded documents needs Mongoose 7.8 or later here (older versions build its filters without the tenant).
+- **Writes** take the tenant from the document (`create`, `save`, `insertMany`) or from the filter (`updateOne({ tenantId: 'acme', … })`, `updateMany`).
+- **Updates that cannot write encrypted fields:** those without the tenant in the filter, and those with a collation (one that ignores case could match another tenant's documents). The package sends an exact collation itself, so a default collation of the collection cannot widen the match either.
+- **`document.updateOne()`** filters by `_id` only, so it cannot write encrypted fields here. Use `save()` or `Model.updateOne({ _id, tenantId }, …)`.
+- **Moving a document to another tenant:** replace the document. An update cannot change the tenant field.
+- **`bulkSave()`** of loaded documents needs Mongoose 7.8 or later here (older versions build its filters without the tenant).
 - **Reads** use each result's tenant field, so a query can return several tenants. The tenant field is always returned, even when a projection leaves it out. A value copied into another tenant's document fails with `DecryptionError`.
 - **Keys are loaded on demand** by the plugin's hooks for the tenant a document or filter names, and cached (`maxTenants`, default 1000). For `populate`, `bulkWrite`, `insertMany` and reads across tenants, call `await tenantKeys.ready(tenantId)` first (for example in a request middleware); otherwise they fail with `KeysUnavailableError`.
 - **Searchable fields** need a search key per tenant (`load` returns `{ keys, searchKey }`), so the search hashes are shredded too; queries on them must name the tenant.
-- **Shredding:** delete the key in your KMS, then call `tenantKeys.forget(tenantId)` (or set `maxAge`, so every process stops using it within that time); a load already running then does not bring the key back. Reads and writes of that tenant's encrypted fields then fail with `KeysUnavailableError`; counting, deleting and updating its readable fields still work, so you can remove the documents. A failed or empty load is remembered for 5 seconds. `load()` errors reach you as `KeysUnavailableError` with the original as `cause`.
+- **Shredding:** delete the key in your KMS, then call `tenantKeys.forget(tenantId)`. Or set `maxAge`, so every process stops using the key within that time. A load that is already running does not bring it back.
+- **After shredding,** reads and writes of that tenant's encrypted fields fail with `KeysUnavailableError`. Counting, deleting and updating its readable fields still work, so you can remove the documents.
+- **Errors of `load()`** reach you as `KeysUnavailableError`, with the original as `cause`. A failed or empty load is remembered for 5 seconds.
 - **One provider, several models:** if one of them has searchable fields, `load` must return a `searchKey` for every tenant. The field cipher has no `tenantKeys` option: build one cipher per tenant with that tenant's keys.
 - **Rotation:** return the tenant's new key first and the old one after it from `load`, then run `reencryptAll()`; it loads each tenant's keys itself.
 
@@ -364,11 +424,21 @@ const plain = cipher.decrypt(message); // in the consumer, with the same keys
 console.log(plain.email, cipher.decryptValue('ssn', message.ssn));
 ```
 
-Pass `schema` (the model's schema) to get identical results for arrays of values, setters and search hashes, and to use `searchable` (`cipher.blindIndex(path, value)` gives the hash to query with the plain driver) or `encryptAllExcept`. `keyProvider` and `bindToDocument` work the same as in the plugin. With `bindToDocument`, the `_id` must keep its type: plain `JSON.stringify` turns an ObjectId into a string, so send such messages as EJSON (`mongoose.mongo.BSON.EJSON.stringify` / `.parse`). Values that BSON would silently change (a `Set`, an invalid `Date` inside an object, functions) throw `EncryptionError`. With a model at hand, `Model.encryptFields(data)` and `Model.decryptFields(data)` do the same.
+- **`schema`:** pass the model's schema to get the same results as the model for arrays of values, setters and search hashes. `searchable` and `encryptAllExcept` need it. `cipher.blindIndex(path, value)` gives the hash to query with the plain driver.
+- **`keyProvider` and `bindToDocument`** work as in the plugin. With `bindToDocument`, the `_id` must keep its type: `JSON.stringify` turns an ObjectId into a string, so send such messages as EJSON (`EJSON.stringify` and `EJSON.parse` from `mongoose.mongo.BSON`).
+- **Values that BSON would silently change** (a `Set`, an invalid `Date` inside an object, functions) throw `EncryptionError`.
+- **With a model at hand,** `Model.encryptFields(data)` and `Model.decryptFields(data)` do the same.
 
 ## Audit and monitoring
 
-The package publishes events through Node.js [`diagnostics_channel`](https://nodejs.org/api/diagnostics_channel.html), for audit logs, alerts and metrics: every document whose encrypted fields were read (a read audit log), a value that could not be decrypted (tampering, a wrong or missing key, a value copied from another document), key loads by a key provider, and finished `reencryptAll()` runs. Events contain model names, field paths, key ids, error codes and, for reads, the document `_id`; never values or keys. They cost nothing when nobody subscribes.
+The package publishes events through Node.js [`diagnostics_channel`](https://nodejs.org/api/diagnostics_channel.html), for audit logs, alerts and metrics:
+
+- a document's encrypted fields were read (a read audit log)
+- a value could not be decrypted: tampering, a wrong or missing key, or a value copied from another document
+- a key provider loaded its keys, or failed to
+- `reencryptAll()` or `decryptAll()` finished
+
+Events contain model names, field paths, key ids, error codes and, for reads, the document `_id`. **They never contain values or keys.** They cost nothing when nobody subscribes.
 
 ```ts
 import { subscribe } from 'node:diagnostics_channel';
@@ -419,7 +489,11 @@ const rows = await Patient.find().setOptions({ decrypt: false }).lean(); // rows
 const stats = await Patient.aggregate([{ $match: {} }]).option({ decrypt: false } as any);
 ```
 
-It works on `find`, `findOne` and `aggregate` (any other operation refuses it, so an export never gets plain text by mistake); queries on searchable fields are still rewritten. Documents that `populate` adds are read through their own model and are decrypted. It needs `lean()` (a Mongoose document of encrypted values could be saved back, encrypting them twice) and is refused on writes (`findOneAndUpdate` and the like always decrypt what they return). No read audit event is sent, since nothing is decrypted. Do not write such results back with `create` or `insertMany`: their encrypted text would be encrypted again as if it were the value.
+- **Works on** `find`, `findOne` and `aggregate`. Every other operation refuses it, so an export never gets plain text by mistake.
+- **Needs `lean()`:** a Mongoose document of encrypted values could be saved back, which would encrypt them twice.
+- **Do not write such results back** with `create` or `insertMany`: their encrypted text would be encrypted again as if it were the value.
+- **`populate`:** documents it adds are read through their own model and are decrypted.
+- Queries on searchable fields still work. No read audit event is sent, since nothing is decrypted.
 
 ## Change streams
 
@@ -439,11 +513,16 @@ stream.on('change', (change) => console.log(change));
 stream.on('error', (error) => console.error(error));
 ```
 
-Without `decrypt: true`, events stay encrypted, because they are often copied to other systems. An event that cannot be decrypted is an `error`, never skipped. Not with `tenantKeys`: there, call `Model.decryptFields(change.fullDocument)` yourself. Conditions in the pipeline see the stored, encrypted values.
+Without `decrypt: true`, events stay encrypted, because they are often copied to other systems. An event that cannot be decrypted is an `error`, never skipped. Not with `tenantKeys`: there, call `Model.decryptFields()` on `change.fullDocument` yourself. Conditions in the pipeline see the stored, encrypted values.
 
 ## NestJS
 
-The plugin works with `@nestjs/mongoose` like any Mongoose plugin: call `schema.plugin()` with `mongooseEncryptionDecryption` and its options on the schema that `SchemaFactory.createForClass()` returns, once, where the schema is created, before `MongooseModule.forFeature()` builds the model. Do not add it in a `forFeatureAsync` factory that can run more than once for the same schema: adding the plugin again for a field it already encrypts throws (with a 1.x-style config, the second use skips that field with a warning), so it is never encrypted twice. Map the error codes (`ErrorCodes`) to HTTP responses in an exception filter, and call `tenantKeys.ready(tenantId)` in a request middleware when you use keys per tenant.
+The plugin works with `@nestjs/mongoose` like any Mongoose plugin:
+
+- **Where:** call `schema.plugin()` with `mongooseEncryptionDecryption` and its options on the schema that `SchemaFactory.createForClass()` returns, before `MongooseModule.forFeature()` builds the model.
+- **Only once per schema:** not in a `forFeatureAsync` factory that can run more than once for the same schema. Adding the plugin again for a field it already encrypts throws (with a 1.x-style config, it is skipped with a warning), so nothing is ever encrypted twice.
+- **Errors:** map the codes (`ErrorCodes`) to HTTP responses in an exception filter.
+- **Keys per tenant:** call `tenantKeys.ready(tenantId)` in a request middleware.
 
 ## Options
 
@@ -485,10 +564,21 @@ Warnings (once per process, via `process.emitWarning`; silence with `MED_NO_WARN
 
 - **Cipher:** AES-256-GCM via Node.js `crypto`, a fresh random 96-bit nonce per value, 128-bit authentication tag. The key id and the field path are authenticated with the value, so a changed value, or one copied to another field, fails with `DecryptionError`.
 - **Format:** `med2.<key id>.<base64url(nonce | ciphertext | tag)>`; one type byte inside keeps numbers, dates, booleans, buffers and objects (as BSON) typed.
-- **Not protected:** someone with both the database and the key; copying a value to the same field of another document (unless `bindToDocument` is on); the length of values; which values are `null`; for searchable fields, which documents share a value.
+- **Not protected:** someone with both the database and the key; copying a value to the same field of another document (unless `bindToDocument` is on); the length of values; which values are `null`; for searchable fields, which documents share a value (and with `prefix` or `suffix`, a start or end).
 - **1.x data** (AES-256-CBC, no integrity check, a key with 128 bits of strength) stays readable. Move it to v2 with `writeFormat: 'v2'` + `reencryptAll()`.
 
 Threat model and key management: [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md). Report vulnerabilities privately: [SECURITY.md](SECURITY.md). This package has not had an independent security audit.
+
+### Checklist for production
+
+1. Create keys with `generate-key`, one for encryption and another as `searchKey`. Never commit them.
+2. Back up the keys, apart from the database, and test that you can restore them. Without them the data is lost.
+3. Coming from 1.x: when you no longer need to roll back, set `writeFormat: 'v2'` and run `reencryptAll()`.
+4. Try `reencryptAll()` and `decryptAll()` with `dryRun: true` first, and take a backup.
+5. Once `encryptionStatus()` shows no `plain` values, set `requireEncrypted: true`, so values written around the plugin are noticed.
+6. Consider `bindToDocument` if someone could write to the database but not read the keys.
+7. Make only fields searchable that you must search, and use `prefix` and `suffix` sparingly.
+8. Subscribe to `DiagnosticChannels.DECRYPT_ERROR` to hear about tampering or a missing key.
 
 ## Migrating from v1
 
@@ -553,14 +643,34 @@ CSFLE / QE: MongoDB Client-Side Field Level Encryption and Queryable Encryption.
 | TypeScript types | bundled | bundled | bundled | via the driver |
 | Migration to this package | — | [tested script](docs/MIGRATING-FROM-OTHER-PLUGINS.md) | [tested script](docs/MIGRATING-FROM-OTHER-PLUGINS.md) | — |
 
-In this package: values are tied to their document with `bindToDocument`, keys rotate with key ids and `reencryptAll()`, equality queries use a blind index, any KMS plugs in through `keyProvider` (refreshed without a restart), `tenantKeys` gives keys per tenant (crypto-shredding), `createFieldCipher` works without a model (documents and values), and audit events go through `diagnostics_channel` (reads and failures). In mongoose-field-encryption, a nested path is stored readable †, a changed value decrypts to a different value without an error †, equality queries need a fixed salt (deterministic encryption), and outside a model it encrypts single values (`fieldEncryption.encrypt`/`decrypt`). mongoose-encryption authenticates values with an HMAC and the document's `_id`. CSFLE rotates keys with a key vault and a KMS (cloud KMS providers, KMIP).
+**How this package does it:**
+
+- values tied to their document: `bindToDocument`
+- key rotation: key ids and `reencryptAll()`
+- equality queries: a blind index (`searchable`)
+- any KMS: `keyProvider`, refreshed without a restart
+- keys per tenant: `tenantKeys` (crypto-shredding)
+- without a model: `createFieldCipher` (documents and values)
+- audit events: `diagnostics_channel` (reads and failures)
+
+**About the others:**
+
+- **mongoose-field-encryption:** a nested path is stored readable †, and a changed value decrypts to a different value without an error †. Equality queries need a fixed salt (deterministic encryption). Outside a model it encrypts single values (`fieldEncryption.encrypt`/`decrypt`).
+- **mongoose-encryption:** authenticates values with an HMAC and the document's `_id`.
+- **CSFLE:** rotates keys with a key vault and a KMS (cloud KMS providers, KMIP).
+
+**Notes on the table:**
 
 - ¹ Queryable Encryption adds range queries, and prefix, suffix and substring queries on recent servers.
 - ² mongoose-field-encryption stores `updateMany` and `bulkWrite` values readable †; mongoose-encryption stores `$set` values readable †.
 - ³ Automatic encryption needs Atlas or Enterprise; Queryable Encryption needs a replica set.
 - ⁴ With the driver's explicit encryption.
 
-Where alternatives are stronger: MongoDB's native encryption keeps keys out of your app process (the KMS decrypts data keys; a `keyProvider` still brings them into the process) and supports richer queries; mongoose-encryption can also authenticate readable fields you choose (`additionalAuthenticatedFields`) and tie values to a collection (`collectionId`), while `bindToDocument` covers the encrypted fields of one document; mongoose-field-encryption can encrypt `null` values (here `null` stays `null`).
+**Where the others are stronger:**
+
+- **MongoDB's native encryption** supports richer queries and keeps keys out of your app process (the KMS decrypts data keys). A `keyProvider` still brings them into the process.
+- **mongoose-encryption** can also authenticate readable fields you choose (`additionalAuthenticatedFields`) and tie values to a collection (`collectionId`). `bindToDocument` covers the encrypted fields of one document.
+- **mongoose-field-encryption** can encrypt `null` values. Here `null` stays `null`.
 
 **Switching from mongoose-encryption or mongoose-field-encryption?** Tested migration scripts and a step-by-step guide: [docs/MIGRATING-FROM-OTHER-PLUGINS.md](docs/MIGRATING-FROM-OTHER-PLUGINS.md).
 
@@ -593,6 +703,7 @@ Good to know before you start. Where something cannot work, the package throws a
 - Encrypted text is longer than the value: about 47 bytes plus a third.
 - `reencryptAll()`, `decryptAll()` and `encryptionStatus()` read the whole collection (or your `filter`): run them as jobs, not per request.
 - It does not protect against someone who has both the database and the keys, or who controls your application server.
+- Encrypting fields can help with rules such as GDPR or HIPAA, but using this package does not make an application compliant.
 
 Every query and operator: [docs/QUERYING.md](docs/QUERYING.md). What is protected: [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md).
 
@@ -608,7 +719,9 @@ Use it when you want field-level encryption on any MongoDB edition (including Co
 
 **Can I stop using it later?** Yes. `Model.decryptAll()` turns the stored values back into plain ones. See [Stop encrypting a field](#stop-encrypting-a-field).
 
-**How do I query encrypted fields?** Mark them `searchable` for equality queries. Ranges and regex are not possible. See [Querying encrypted fields](#querying-encrypted-fields).
+**How do I query encrypted fields?** Mark them `searchable` for equality queries. Ranges, sorting and free patterns are not possible. See [Querying encrypted fields](#querying-encrypted-fields).
+
+**Can I search by the last 4 digits or the first letters?** Yes, if you turn it on for the field: `searchable: { phone: { suffix: 4 } }`, then `{ phone: /5678$/ }`. It reveals more than equality. See [Search by the start or end of a value](#search-by-the-start-or-end-of-a-value).
 
 **Which Mongoose versions work?** 6.6 through 9. The oldest and latest release of each line are in the CI matrix and were verified locally on Node.js 18–26 with MongoDB 6.0, 7.0, 8.3 and 9.0 (see the table above).
 
@@ -636,7 +749,7 @@ Use it when you want field-level encryption on any MongoDB edition (including Co
 
 **Does it work with Next.js?** Yes, in server code (route handlers, server components, server actions) on the Node.js runtime. Every change is checked by building a Next.js app with Turbopack and with webpack. Use 2.0.1 or later: in 2.0.0, imports were `undefined` under Turbopack.
 
-**Does it work with bundlers (esbuild, webpack)?** It is a Node.js server library. When bundling to ESM with esbuild, add the usual `createRequire` banner for packages that use `require('crypto')`, or keep it external.
+**Does it work with Bun, Deno and bundlers?** Yes, on the server. CI loads it in Bun, Deno, webpack, Rspack, Rollup, Vite and esbuild on every change. Two notes: when bundling to ESM with esbuild, add the usual `createRequire` banner for packages that use `require('crypto')`, or keep it external. And webpack 5.114.0 and 5.114.1 have a bug in their new minifier that breaks bundled server code ("Cannot access … before initialization", checked 2026-12-21): use 5.113, or `optimization: { minimize: false }`.
 
 ## Contributing and releases
 

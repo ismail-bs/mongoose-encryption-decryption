@@ -160,6 +160,52 @@ test('search hashes go away, several documents of a unique field included', asyn
   expect(await without(M, { email: String }).countDocuments({ email: /^a@/ })).toBe(1);
 });
 
+test('hashes of a field that is not searchable any more go away too', async () => {
+  const collection = place();
+  const definition = {
+    email: String,
+    phone: String,
+    contacts: [{ phone: String }],
+    tags: [String],
+  };
+  const fields = ['email', 'phone', 'contacts.phone', 'tags'];
+  const Before = model(
+    definition,
+    { fields, searchKey: SEARCH_KEY, searchable: fields },
+    collection,
+  );
+  const { _id } = await Before.create({
+    email: 'a',
+    phone: 'b',
+    contacts: [{ phone: 'c' }],
+    tags: ['x', null],
+  });
+  const Now = model(definition, { fields }, collection);
+  await Now.decryptAll({ ...YES, fields: ['phone', 'contacts.phone'] });
+  const raw = await stored(Now, _id);
+  expect(raw).toMatchObject({ phone: 'b', contacts: [{ phone: 'c' }] });
+  expect('phone__bidx' in raw || 'phone__bidx' in raw.contacts[0]).toBe(false);
+  expect(raw.email__bidx).toBeDefined(); // not chosen
+  expect(await Now.decryptAll(YES)).toMatchObject({ updated: 1 });
+  expect(JSON.stringify(await stored(Now, _id))).not.toMatch(/__bidx|med2\./);
+  expect(await Now.decryptAll(YES)).toMatchObject({ updated: 0 });
+});
+
+test('a field of the application that is only named like a hash is kept', async () => {
+  const M = model({ phone: String, tags: [String] }, { fields: ['phone', 'tags'] });
+  const { _id } = await M.create({ phone: 'b', tags: ['x'] });
+  await driver(M).updateOne(
+    { _id },
+    { $set: { phone__bidx: 'my own', tags__bidx: ['mine', null] } },
+  );
+  await M.decryptAll(YES);
+  expect(await stored(M, _id)).toMatchObject({
+    phone: 'b',
+    phone__bidx: 'my own',
+    tags__bidx: ['mine', null],
+  });
+});
+
 test('only the chosen fields', async () => {
   const M = model(
     { ssn: String, phone: String, contacts: [{ phone: String }] },
