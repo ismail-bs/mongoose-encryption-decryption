@@ -13,7 +13,15 @@
 // the release smoke test runs. Install scripts are disabled in the projects,
 // so Bun and Deno run from their platform packages. Used by: ci.yml, canary.yml.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +31,10 @@ const option = (name) => {
   const index = process.argv.indexOf(name);
   return index === -1 ? undefined : process.argv[index + 1];
 };
-const work = mkdtempSync(join(tmpdir(), 'med-runtimes-'));
+// The real name of the folder: on Windows runners the temporary folder has a
+// short name (RUNNER~1). Vite then sees one file under two names and bundles
+// the package twice.
+const work = mkdtempSync(join(realpathSync.native(tmpdir()), 'med-runtimes-'));
 
 // Resolves with the output; rejects, with the start and end of it, on failure.
 function run(cmd, args, cwd, env = {}) {
