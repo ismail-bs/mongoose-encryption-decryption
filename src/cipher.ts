@@ -81,6 +81,13 @@ export interface FieldCipher {
   decryptValue(path: string, value: unknown, documentId?: unknown): unknown;
   /** The search hash of a value of a searchable field, for queries with the plain driver. */
   blindIndex(path: string, value: unknown): string;
+  /**
+   * Every hash a stored value can have, that of new values first: query with
+   * `$in` while `searchKey` is a list.
+   *
+   * @since 2.1.0
+   */
+  blindIndexes(path: string, value: unknown): string[];
 }
 
 /** A schema that declares nothing and is not strict: every path is free. */
@@ -174,11 +181,15 @@ class Cipher implements FieldCipher {
   }
 
   blindIndex(path: string, value: unknown): string {
+    return this.blindIndexes(path, value)[0];
+  }
+
+  blindIndexes(path: string, value: unknown): string[] {
     const leaf = this.leaf(path);
     if (!leaf.searchable) {
       throw new EncryptionConfigError(`The field "${path}" is not searchable.`);
     }
-    return this.engine.blindIndex(leaf, value);
+    return this.engine.blindIndexes(leaf, value);
   }
 }
 

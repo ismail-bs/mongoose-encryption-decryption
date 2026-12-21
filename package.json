@@ -38,7 +38,9 @@
     "key rotation",
     "encrypt fields",
     "nestjs",
-    "nextjs"
+    "nextjs",
+    "partial search",
+    "change streams"
   ],
   "homepage": "https://github.com/ismail-bs/mongoose-encryption-decryption#readme",
   "bugs": {

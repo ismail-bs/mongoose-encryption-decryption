@@ -23,8 +23,27 @@ export interface SearchableOptions {
    * writes and on queries, so both sides hash the same text.
    */
   normalize?: (value: any) => any;
-  /** Makes the index unique, to reject two documents with the same value. */
+  /**
+   * Makes the index unique, to reject two documents with the same value. Not
+   * for fields inside an array.
+   */
   unique?: boolean;
+  /**
+   * Lengths of the start of the value that can be searched, with
+   * `/^017/` for `prefix: 3`: whole numbers from 3 to 64. Every length is a
+   * hash of its own that reveals which documents share that start. For
+   * string fields outside arrays, and not with `unique`. A `normalize`
+   * must treat the start like the whole (lower case, removing spaces).
+   *
+   * @since 2.1.0
+   */
+  prefix?: number | number[];
+  /**
+   * Like `prefix`, for the end of the value: `/5678$/` for `suffix: 4`.
+   *
+   * @since 2.1.0
+   */
+  suffix?: number | number[];
 }
 
 export interface SearchableInfo {
@@ -33,6 +52,26 @@ export interface SearchableInfo {
   /** Full path of the index field. */
   indexPath: string;
   normalize?: (value: any) => any;
+  /** Lengths of the start and the end that can be searched. */
+  prefix: number[];
+  suffix: number[];
+}
+
+/**
+ * Deletes the blind index of a field from data, where it is: `segments` is
+ * the path of the field from there, through objects and arrays.
+ */
+export function removeIndex(target: unknown, segments: string[], indexKey: string): void {
+  const data = raw(target);
+  if (Array.isArray(data)) {
+    data.forEach((item) => removeIndex(item, segments, indexKey));
+  } else if (isRecord(data)) {
+    if (segments.length > 1) {
+      removeIndex(data[segments[0]], segments.slice(1), indexKey);
+    } else {
+      delete data[indexKey];
+    }
+  }
 }
 
 /** One encrypted field, as the options and the schema describe it. */
@@ -222,6 +261,21 @@ function finish(
   return { type, elements: false, throughArray, kinds, owner };
 }
 
+/** The `prefix` or `suffix` option as a list of lengths. */
+function lengths(path: string, name: string, option: number | number[] | undefined): number[] {
+  const list = option === undefined ? [] : Array.isArray(option) ? option : [option];
+  for (const length of list) {
+    // One or two characters have so few values that their hashes could be
+    // guessed by counting; long ones are better served by equality.
+    if (!Number.isInteger(length) || length < 3 || length > 64) {
+      throw new EncryptionConfigError(
+        `"searchable.${path}.${name}" must be a whole number from 3 to 64, or a list of them.`,
+      );
+    }
+  }
+  return [...new Set(list)];
+}
+
 /**
  * Checks the field lists against the schema and builds the path tree. It
  * also adds the blind index fields of searchable fields to the schema.
@@ -271,9 +325,33 @@ export function compilePaths(
 
     const searchOptions = searchable[path];
     if (searchOptions) {
-      if (resolved.throughArray || resolved.elements) {
+      const prefix = lengths(path, 'prefix', searchOptions.prefix);
+      const suffix = lengths(path, 'suffix', searchOptions.suffix);
+      if (prefix.length + suffix.length > 0) {
+        if (resolved.throughArray || resolved.elements) {
+          // The hashes of one value are an array; inside another array, the
+          // positional operator ("contacts.$") would point to the wrong one.
+          throw new EncryptionConfigError(
+            `"searchable.${path}" cannot have "prefix" or "suffix": the field is inside an array.`,
+          );
+        }
+        if (searchOptions.unique) {
+          // The index would refuse two values that only share an end.
+          throw new EncryptionConfigError(
+            `"searchable.${path}" cannot have "unique" together with "prefix" or "suffix".`,
+          );
+        }
+        if (resolved.type?.instance !== 'String') {
+          throw new EncryptionConfigError(
+            `"searchable.${path}" can only have "prefix" or "suffix" on a String field.`,
+          );
+        }
+      }
+      if ((resolved.throughArray || resolved.elements) && searchOptions.unique) {
+        // MongoDB indexes an element without the field as null, so two
+        // documents with such an element would count as duplicates.
         throw new EncryptionConfigError(
-          `The field "${path}" cannot be searchable: fields inside arrays are not supported.`,
+          `The field "${path}" cannot be unique: it is inside an array.`,
         );
       }
       const indexKey = leaf.key + BLIND_INDEX_SUFFIX;
@@ -281,6 +359,8 @@ export function compilePaths(
         indexKey,
         indexPath: [...segments.slice(0, -1), indexKey].join('.'),
         normalize: searchOptions.normalize,
+        prefix,
+        suffix,
       };
       if (!resolved.owner) {
         // Mongoose drops fields it does not know from a query (strictQuery),

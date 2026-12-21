@@ -50,6 +50,8 @@ export const DiagnosticChannels = {
   KEYS_LOAD_FAILED: 'mongoose-encryption-decryption:keys-load-failed',
   /** `Model.reencryptAll()` finished. */
   REENCRYPT: 'mongoose-encryption-decryption:reencrypt',
+  /** `Model.decryptAll()` finished: stored values were turned into plain ones. */
+  DECRYPT_ALL: 'mongoose-encryption-decryption:decrypt-all',
 } as const;
 
 /**
@@ -74,7 +76,8 @@ export interface DecryptEvent {
   model?: string;
   /**
    * What read it: the collection function (`find`, `findOne`,
-   * `findOneAndUpdate`, `aggregate`, `distinct`, ...) or `decryptFields`.
+   * `findOneAndUpdate`, `aggregate`, `distinct`, `watch`, ...) or
+   * `decryptFields`.
    */
   operation: string;
   /**
@@ -147,6 +150,16 @@ export interface ReencryptEvent {
   failed: number;
   /** Whether it was a dry run. */
   dryRun: boolean;
+}
+
+/**
+ * Message of {@link DiagnosticChannels}.DECRYPT_ALL.
+ *
+ * @since 2.1.0
+ */
+export interface DecryptAllEvent extends ReencryptEvent {
+  /** The fields that were decrypted, or `undefined` for all of them. */
+  fields?: string[];
 }
 
 /**

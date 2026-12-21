@@ -2,8 +2,8 @@
  * The engine: rewrites the plain data Mongoose exchanges with the driver.
  *
  * Responsibility: encrypt documents, transform filters, updates and
- * aggregation pipelines, decrypt results, and plan re-encryption, for one
- * use of the plugin on one schema. Synchronous and pure: it never changes
+ * aggregation pipelines, decrypt results, and plan the rewriting of
+ * stored documents, for one use of the plugin on one schema. Synchronous and pure: it never changes
  * what it is given and returns copies where something changes.
  * Depends on: `crypto.ts` (KeyRing), `paths.ts` (compiled field tree),
  * `diagnostics.ts`, `errors.ts`. Used by: `plugin.ts` (the collection
@@ -14,10 +14,11 @@
  * key ring, `tenantKeys`). The tenant comes from the document's tenant
  * field, or from an equality in the filter of a query or update.
  */
-import { documentBinding, hideKeys, KeyRing } from './crypto';
+import { documentBinding, hideKeys, KeyRing, ValueForm, valueForm } from './crypto';
 import { noteDecryptError } from './diagnostics';
 import { DecryptionError, UnsupportedOperationError } from './errors';
 import {
+  BLIND_INDEX_SUFFIX,
   CompiledPaths,
   fromMap,
   isPlainObject,
@@ -28,6 +29,7 @@ import {
   put,
   raw,
   relate,
+  removeIndex,
   Relation,
   walk,
 } from './paths';
@@ -37,6 +39,8 @@ export interface SearchEquality {
   path: string;
   leaf: Leaf;
   value: unknown;
+  /** The condition is on the start or end of the value only. */
+  part?: boolean;
 }
 
 export interface UpdateContext {
@@ -174,6 +178,49 @@ function siblingPath(path: string, key: string): string {
   return at === -1 ? key : path.slice(0, at + 1) + key;
 }
 
+/**
+ * Where the hash of the value at `path` is: next to it, and for one element
+ * of an array of values ("tags.0") at the same position of the hash array.
+ */
+function indexPathOf(path: string, leaf: Leaf): string {
+  const indexKey = leaf.searchable!.indexKey;
+  const last = lastSegment(path);
+  return leaf.elements && isPositional(last)
+    ? `${siblingPath(path.slice(0, -last.length - 1), indexKey)}.${last}`
+    : siblingPath(path, indexKey);
+}
+
+/** What is stored for a searchable value: its hash, or several in an array. */
+type StoredHash = string | (string | null)[];
+
+/** Whether a value has the form of a stored hash: HMAC-SHA-256 as base64url, or an array of them. */
+function isHash(value: unknown): boolean {
+  return Array.isArray(value)
+    ? value.some(isHash) && value.every((item) => item === null || isHash(item))
+    : typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
+}
+
+function sameHash(a: unknown, b: StoredHash): boolean {
+  return Array.isArray(b)
+    ? Array.isArray(a) && a.length === b.length && b.every((hash, index) => hash === a[index])
+    : a === b;
+}
+
+/**
+ * A pattern for exactly the start (`^text`) or the end (`text$`) of a value,
+ * or `undefined` for any other pattern.
+ */
+function anchored(source: string): { kind: 'prefix' | 'suffix'; text: string } | undefined {
+  const match = /^(\^?)((?:[^\\^$.*+?()[\]{}|]|\\[^A-Za-z0-9])+)(\$?)$/su.exec(source);
+  if (!match || (match[1] === '') === (match[3] === '')) {
+    return undefined;
+  }
+  return {
+    kind: match[1] ? 'prefix' : 'suffix',
+    text: match[2].replace(/\\(.)/gsu, '$1'),
+  };
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -193,6 +240,14 @@ function lastSegment(path: string): string {
   return path.slice(path.lastIndexOf('.') + 1);
 }
 
+/** What a run over stored documents writes to one of them. */
+export interface StoredChange {
+  set: Record<string, unknown>;
+  unset?: Record<string, ''>;
+  /** The values the change is based on: written only while they are still there. */
+  expected: Record<string, unknown>;
+}
+
 /**
  * Encrypts and decrypts the fields of one schema in the data that Mongoose
  * exchanges with the MongoDB driver: documents, filters, updates and
@@ -204,6 +259,8 @@ export class Engine {
   private binding: Buffer | undefined;
   /** The tenant of the values being handled (`tenantKeys`), if known. */
   private tenantName: string | undefined;
+  /** Arrays of values that an earlier `$unwind` stage split. */
+  private unwound: Leaf[] = [];
 
   /**
    * @param keys - The key ring, or a function that returns the current one
@@ -220,7 +277,8 @@ export class Engine {
   constructor(
     private readonly keys: KeyRing | (() => KeyRing),
     readonly paths: CompiledPaths,
-    private readonly requireEncrypted: boolean,
+    /** The `requireEncrypted` option: stored plain values are refused. */
+    readonly requireEncrypted: boolean,
     readonly bind: BindingMode = false,
     readonly tenant?: TenantSource,
   ) {}
@@ -358,6 +416,43 @@ export class Engine {
     return this.ring.blindIndex(leaf.path, normalize ? normalize(value) : value);
   }
 
+  /** What to store next to a value that is not null. */
+  private storedHash(leaf: Leaf, value: unknown): StoredHash {
+    if (leaf.elements && Array.isArray(value)) {
+      // One hash per element, at its position, so that updates by position
+      // and $push with $position or $slice keep both arrays in step.
+      return value.map((element) => this.elementHash(leaf, element));
+    }
+    const { normalize, prefix, suffix } = leaf.searchable!;
+    const whole = this.searchValue(leaf, value);
+    if (prefix.length + suffix.length === 0) {
+      return whole;
+    }
+    const hashes = [whole];
+    const text = normalize ? normalize(value) : value;
+    if (typeof text === 'string') {
+      const characters = Array.from(text);
+      const add = (kind: string, length: number, part: string[]): void => {
+        if (characters.length >= length) {
+          hashes.push(this.ring.partIndexes(leaf.path, `${kind}:${length}`, part.join(''))[0]);
+        }
+      };
+      prefix.forEach((length) => add('prefix', length, characters.slice(0, length)));
+      suffix.forEach((length) => add('suffix', length, characters.slice(-length)));
+    }
+    return hashes;
+  }
+
+  private elementHash(leaf: Leaf, element: unknown): string | null {
+    return element === null || element === undefined ? null : this.searchValue(leaf, element);
+  }
+
+  /** Every hash a stored value can have (several while the search key changes). */
+  private searchValues(leaf: Leaf, value: unknown): string[] {
+    const normalize = leaf.searchable?.normalize;
+    return this.ring.blindIndexes(leaf.path, normalize ? normalize(value) : value);
+  }
+
   /** What the schema makes of a value: its setters and its cast. */
   private throughSchema(leaf: Leaf, value: unknown): unknown {
     return leaf.type && value !== null && value !== undefined
@@ -371,13 +466,18 @@ export class Engine {
    * was stored. (Mongoose has done that already for the values of a query.)
    */
   blindIndex(leaf: Leaf, value: unknown): string {
+    return this.blindIndexes(leaf, value)[0];
+  }
+
+  /** Like {@link blindIndex}: every hash the stored value can have, that of new values first. */
+  blindIndexes(leaf: Leaf, value: unknown): string[] {
     if (value === null || value === undefined) {
       // A null value is stored without a hash, so no hash could match it.
       throw new UnsupportedOperationError(
         `"${leaf.path}" has no search hash for ${value}: query { ${leaf.path}: null } instead.`,
       );
     }
-    return this.searchValue(leaf, this.throughSchema(leaf, value));
+    return this.searchValues(leaf, this.throughSchema(leaf, value));
   }
 
   /** Encrypts the value of a field: one value, or every element of an array. */
@@ -399,7 +499,9 @@ export class Engine {
   /** Decrypts one stored value of a field; the reverse of {@link encryptField}. */
   decryptField(leaf: Leaf, value: unknown, documentId?: unknown): unknown {
     return this.withDocument(documentId, () =>
-      leaf.elements && Array.isArray(value)
+      Array.isArray(value) &&
+      // Version 1 stored some arrays one encrypted element at a time.
+      (leaf.elements || value.some((element) => this.ring.isLegacy(element)))
         ? value.map((element) => this.decrypt(element, this.requireEncrypted, leaf.path))
         : this.decrypt(value, this.requireEncrypted, leaf.path),
     );
@@ -472,7 +574,7 @@ export class Engine {
         }
         put(copy, key, this.encryptValue(leaf, current));
         if (leaf.searchable) {
-          copy[siblingPath(key, leaf.searchable.indexKey)] = this.searchValue(leaf, current);
+          copy[indexPathOf(key, leaf)] = this.storedHash(leaf, current);
         }
       }
     }
@@ -534,17 +636,63 @@ export class Engine {
   /** Removes the blind index fields from a plain document. */
   hideIndexes(target: any): void {
     for (const leaf of this.paths.leaves) {
-      if (!leaf.searchable) {
-        continue;
+      if (leaf.searchable) {
+        removeIndex(target, leaf.path.split('.'), leaf.searchable.indexKey);
       }
-      let container = raw(target);
-      const segments = leaf.path.split('.');
-      for (let index = 0; index < segments.length - 1 && container; index++) {
-        container = isRecord(container) ? raw(container[segments[index]]) : undefined;
+    }
+  }
+
+  /**
+   * Decrypts the changed fields of a change stream event where they are
+   * (`updateDescription`), and removes the search hashes among them.
+   */
+  decryptChange(description: any, documentId: unknown, decrypted?: Set<string>): void {
+    const isHashPath = (path: unknown): boolean => {
+      const clean = String(path)
+        .split('.')
+        .filter((segment) => !isPositional(segment))
+        .join('.');
+      return this.paths.leaves.some((leaf) => leaf.searchable?.indexPath === clean);
+    };
+    const updated = description.updatedFields;
+    if (isRecord(updated)) {
+      for (const [path, value] of Object.entries(updated)) {
+        if (isHashPath(path)) {
+          delete updated[path];
+          continue;
+        }
+        const relation = relate(this.paths.root, path);
+        if (relation.kind === 'leaf') {
+          updated[path] = this.decryptField(relation.leaf, value, documentId);
+          if (updated[path] !== value) {
+            decrypted?.add(relation.leaf.path);
+          }
+        } else if (relation.kind === 'ancestor') {
+          this.withDocument(documentId, () =>
+            this.decryptInPlace(relation.node, value, undefined, decrypted),
+          );
+          for (const leaf of this.paths.leaves) {
+            const parent = `${path
+              .split('.')
+              .filter((segment) => !isPositional(segment))
+              .join('.')}.`;
+            if (leaf.searchable && leaf.path.startsWith(parent)) {
+              const inner = leaf.path.slice(parent.length).split('.');
+              removeIndex(value, inner, leaf.searchable.indexKey);
+            }
+          }
+        }
       }
-      if (isRecord(container) && leaf.searchable.indexKey in container) {
-        delete container[leaf.searchable.indexKey];
-      }
+    }
+    if (Array.isArray(description.removedFields)) {
+      description.removedFields = description.removedFields.filter(
+        (path: unknown) => !isHashPath(path),
+      );
+    }
+    if (Array.isArray(description.truncatedArrays)) {
+      description.truncatedArrays = description.truncatedArrays.filter(
+        (entry: any) => !isHashPath(entry?.field),
+      );
     }
   }
 
@@ -620,6 +768,20 @@ export class Engine {
     if (!isRecord(update)) {
       return update;
     }
+    const unusable = context.upsert
+      ? found.find((each) => each.part || each.leaf.inArray || each.leaf.elements)
+      : undefined;
+    if (unusable) {
+      // MongoDB makes a new document from the filter: from "contacts.phone" an
+      // object, not an array with one element, and from the hash of a part a
+      // hash without its value.
+      throw new UnsupportedOperationError(
+        `An upsert cannot use "${unusable.leaf.path}" in its filter: ` +
+          (unusable.part
+            ? 'the condition is only on a part of the value.'
+            : 'it is inside an array.'),
+      );
+    }
     const root = this.paths.root;
     const out: Record<string, any> = {};
     const unsetIndexes: string[] = [];
@@ -650,8 +812,26 @@ export class Engine {
             ? 'push'
             : 'addToSet';
         const target: Record<string, any> = {};
+        // $setOnInsert does nothing when the upsert matches a document, but
+        // an $unset for it would: it would take the hash of a value that
+        // stays, and searches (and a unique index) would miss the document.
+        // Mongoose sends $setOnInsert itself for a schema default of null.
+        const onInsertOnly: string[] = [];
         for (const [path, value] of Object.entries(argument)) {
-          this.assign(target, path, value, mode, unsetIndexes);
+          this.assign(
+            target,
+            path,
+            value,
+            mode,
+            operator === '$setOnInsert' ? onInsertOnly : unsetIndexes,
+          );
+        }
+        for (const path of onInsertOnly) {
+          // A new document gets the hash the filter asks for. Its value is
+          // null here, so that hash must not stay.
+          if (found.some((each) => indexPathOf(each.path, each.leaf) === path)) {
+            target[path] = null;
+          }
         }
         out[operator] = target;
       } else if (FORBIDDEN_OPERATORS.has(operator)) {
@@ -676,7 +856,16 @@ export class Engine {
         for (const path of Object.keys(argument)) {
           const relation = relate(root, path);
           if (relation.kind === 'leaf' && relation.leaf.searchable) {
-            target[siblingPath(path, relation.leaf.searchable.indexKey)] = '';
+            target[indexPathOf(path, relation.leaf)] = '';
+          }
+        }
+        out[operator] = target;
+      } else if (operator === '$pop') {
+        const target: Record<string, any> = { ...argument };
+        for (const [path, end] of Object.entries(argument)) {
+          const relation = relate(root, path);
+          if (relation.kind === 'leaf' && relation.leaf.searchable) {
+            target[indexPathOf(path, relation.leaf)] = end;
           }
         }
         out[operator] = target;
@@ -718,9 +907,9 @@ export class Engine {
           // which left an upserted document without its hash and unfindable.
           // Writing it explicitly is harmless when MongoDB copies it too.
           if (leaf.searchable) {
-            const indexPath = siblingPath(path, leaf.searchable.indexKey);
+            const indexPath = indexPathOf(path, leaf);
             if (!written(indexPath)) {
-              onInsert[indexPath] = this.searchValue(leaf, value);
+              onInsert[indexPath] = this.storedHash(leaf, value);
             }
           }
         }
@@ -783,6 +972,21 @@ export class Engine {
       target[path] = each
         ? { ...value, $each: each.map((element: any) => this.encrypt(element, leaf.path)) }
         : this.encrypt(value, leaf.path);
+      if (leaf.searchable) {
+        // The same $position and $slice, so both arrays stay in step.
+        target[indexPathOf(path, leaf)] = each
+          ? { ...value, $each: each.map((element: any) => this.elementHash(leaf, element)) }
+          : this.elementHash(leaf, value);
+      }
+      return;
+    }
+    // One element of an array of encrypted values, e.g. "tags.0".
+    const single = leaf.elements && isPositional(lastSegment(path));
+    if (single && leaf.searchable && (value === undefined || value === null)) {
+      // Written to both arrays: past the end, it makes both longer, where an
+      // $unset of the hash would leave its array short and out of step.
+      target[path] = value;
+      target[indexPathOf(path, leaf)] = value;
       return;
     }
     if (value === undefined) {
@@ -791,22 +995,22 @@ export class Engine {
         // The driver stores undefined as null (unless the connection ignores
         // undefined): the old value's hash must not keep finding the
         // document, so it is removed, as for null.
-        unsetIndexes.push(siblingPath(path, leaf.searchable.indexKey));
+        unsetIndexes.push(indexPathOf(path, leaf));
       }
       return;
     }
     if (value === null) {
       target[path] = null;
       if (leaf.searchable) {
-        unsetIndexes.push(siblingPath(path, leaf.searchable.indexKey));
+        unsetIndexes.push(indexPathOf(path, leaf));
       }
       return;
     }
-    // One element of an array of encrypted values, e.g. "tags.0".
-    const single = leaf.elements && isPositional(lastSegment(path));
     target[path] = single ? this.encrypt(value, leaf.path) : this.encryptValue(leaf, value);
     if (leaf.searchable) {
-      target[siblingPath(path, leaf.searchable.indexKey)] = this.searchValue(leaf, value);
+      target[indexPathOf(path, leaf)] = single
+        ? this.elementHash(leaf, value)
+        : this.storedHash(leaf, value);
     }
   }
 
@@ -1095,14 +1299,24 @@ export class Engine {
       return pipeline;
     }
     let out: any[] | undefined;
+    // Arrays of values split into one document per element: each still has the
+    // hashes of all elements, so a condition on them would match every one.
+    const unwound: Leaf[] = [];
     for (let index = 0; index < pipeline.length; index++) {
       const stage = pipeline[index];
       if (!isPlainObject(stage)) {
         break;
       }
       const name = Object.keys(stage)[0];
+      if (name === '$unwind') {
+        const path = isPlainObject(stage.$unwind) ? stage.$unwind.path : stage.$unwind;
+        const relation = relate(this.paths.root, String(path).replace(/^\$/, ''));
+        if (relation.kind === 'leaf' && relation.leaf.searchable) {
+          unwound.push(relation.leaf);
+        }
+      }
       if (name === '$match') {
-        const rewritten = this.transformFilter(stage.$match);
+        const rewritten = this.transformFilter(stage.$match, undefined, unwound);
         if (rewritten !== stage.$match) {
           out ??= [...pipeline];
           out[index] = { ...stage, $match: rewritten };
@@ -1156,10 +1370,42 @@ export class Engine {
    * Equalities on searchable fields that every match must meet are added to
    * `found`.
    */
-  transformFilter(filter: any, found?: SearchEquality[]): any {
+  transformFilter(filter: any, found?: SearchEquality[], unwound: Leaf[] = []): any {
     // With tenantKeys, the search hashes are the tenant's own: the filter
     // must name the tenant to query a searchable field.
-    return this.inTenantOf(filter, () => this.filterNode(this.paths.root, filter, found));
+    return this.inTenantOf(filter, () => {
+      this.unwound = unwound;
+      try {
+        return this.filterNode(this.paths.root, filter, found);
+      } finally {
+        this.unwound = [];
+      }
+    });
+  }
+
+  /**
+   * Returns the projection with its `$elemMatch` conditions rewritten like
+   * those of a filter. `filter` names the tenant, with `tenantKeys`.
+   */
+  transformProjection(projection: any, filter: any): any {
+    let out: Record<string, any> | undefined;
+    for (const [key, value] of Object.entries(projection)) {
+      const elemMatch = isPlainObject(value) ? raw((value as any).$elemMatch) : undefined;
+      const relation = isPlainObject(elemMatch) ? relate(this.paths.root, key) : undefined;
+      if (relation?.kind === 'leaf') {
+        throw new UnsupportedOperationError(
+          `A projection cannot use $elemMatch on the encrypted field "${key}". Use "${key}.$" with a filter on it.`,
+        );
+      }
+      if (relation?.kind === 'ancestor') {
+        const inner = this.inTenantOf(filter, () => this.filterNode(relation.node, elemMatch));
+        if (inner !== elemMatch) {
+          out ??= { ...projection };
+          out![key] = { ...(value as object), $elemMatch: inner };
+        }
+      }
+    }
+    return out ?? projection;
   }
 
   private filterNode(node: PathNode, filter: any, found?: SearchEquality[]): any {
@@ -1207,6 +1453,14 @@ export class Engine {
       if (relation.kind === 'ancestor') {
         const elemMatch = isPlainObject(condition) ? raw(condition.$elemMatch) : undefined;
         if (isPlainObject(elemMatch)) {
+          const others = { ...condition };
+          delete others.$elemMatch;
+          if (this.mentionsEncrypted(relation.node, others)) {
+            throw new UnsupportedOperationError(
+              `The query on "${key}" has another condition on an encrypted field next to $elemMatch. ` +
+                'Put each condition in an $and of its own, with $elemMatch or the full path of the field.',
+            );
+          }
           const inner = this.filterNode(relation.node, elemMatch);
           if (inner !== elemMatch) {
             write()[key] = { ...condition, $elemMatch: inner };
@@ -1335,21 +1589,30 @@ export class Engine {
     const cannot = (what: string, equality = false): UnsupportedOperationError =>
       new UnsupportedOperationError(
         leaf.searchable
-          ? `The encrypted field "${leaf.path}" can only be queried for equality ($eq, $ne, $in, $nin), not with ${what}.`
+          ? `The encrypted field "${leaf.path}" can only be queried for equality ($eq, $ne, $in, $nin, $all), not with ${what}.`
           : equality
             ? `The encrypted field "${leaf.path}" cannot be used in a query. Add it to "searchable" to query it for equality.`
             : `The encrypted field "${leaf.path}" cannot be queried with ${what}: encrypted values cannot be ` +
               'matched by pattern or range. Only equality works, on fields listed in "searchable".',
       );
-    const indexKey = leaf.searchable ? siblingPath(key, leaf.searchable.indexKey) : '';
-    const hash = (value: unknown): string => {
+    if (this.unwound.includes(leaf)) {
+      throw new UnsupportedOperationError(
+        `$match cannot use the encrypted field "${leaf.path}" after $unwind has split it. Put the condition before $unwind.`,
+      );
+    }
+    const several = leaf.inArray || leaf.elements;
+    const indexKey = leaf.searchable ? indexPathOf(key, leaf) : '';
+    const hashes = (value: unknown): string[] => {
       if (value instanceof RegExp) {
         throw cannot('a regular expression');
       }
       if (!leaf.searchable) {
         throw cannot('a value', true);
       }
-      return this.searchValue(leaf, value);
+      if (leaf.elements && Array.isArray(value)) {
+        throw cannot('a whole array; use $all for its elements');
+      }
+      return this.searchValues(leaf, value);
     };
     const isNullish = (value: unknown): boolean => value === null || value === undefined;
 
@@ -1357,14 +1620,37 @@ export class Engine {
       target[key] = condition;
       return;
     }
+    if (condition instanceof RegExp && leaf.searchable) {
+      target[indexKey] = this.partCondition(leaf, condition.source, condition.flags);
+      found?.push({ path: key, leaf, value: condition, part: true });
+      return;
+    }
     if (!isOperatorObject(condition)) {
-      target[indexKey] = hash(condition);
+      const wanted = hashes(condition);
+      // With one key it stays the plain equality it always was.
+      target[indexKey] = wanted.length === 1 ? wanted[0] : { $in: wanted };
       found?.push({ path: key, leaf, value: condition });
       return;
     }
 
     const onField: Record<string, any> = {};
     const onIndex: Record<string, any> = {};
+    // While the search key changes, a value has several hashes, so $eq
+    // becomes $in and $ne becomes $nin. The condition may have that operator
+    // already: both must hold, so the lists are intersected or joined.
+    const among = (wanted: string[]): void => {
+      if (onIndex.$in && several) {
+        // In an array, two elements can each meet one of the conditions, so
+        // intersecting them would miss documents.
+        throw cannot('$eq and $in together, while "searchKey" is a list');
+      }
+      onIndex.$in = onIndex.$in
+        ? onIndex.$in.filter((hash: string) => wanted.includes(hash))
+        : wanted;
+    };
+    const notAmong = (unwanted: string[]): void => {
+      onIndex.$nin = [...(onIndex.$nin ?? []), ...unwanted];
+    };
     for (const [operator, operand] of Object.entries(condition)) {
       switch (operator) {
         case '$exists':
@@ -1378,7 +1664,14 @@ export class Engine {
           if (isNullish(operand)) {
             onField[operator] = operand;
           } else {
-            onIndex[operator] = hash(operand);
+            const wanted = hashes(operand);
+            if (wanted.length === 1) {
+              onIndex[operator] = wanted[0];
+            } else if (operator === '$eq') {
+              among(wanted);
+            } else {
+              notAmong(wanted);
+            }
             if (operator === '$eq') {
               found?.push({ path: key, leaf, value: operand });
             }
@@ -1393,7 +1686,12 @@ export class Engine {
           if (nullish.length === operand.length) {
             onField[operator] = operand;
           } else if (nullish.length === 0) {
-            onIndex[operator] = operand.map(hash);
+            const wanted = operand.flatMap(hashes);
+            if (operator === '$in') {
+              among(wanted);
+            } else {
+              notAmong(wanted);
+            }
             if (operator === '$in' && operand.length === 1) {
               // MongoDB treats $in with one value as an equality.
               found?.push({ path: key, leaf, value: operand[0] });
@@ -1403,6 +1701,46 @@ export class Engine {
           }
           break;
         }
+        case '$all': {
+          if (!Array.isArray(operand) || operand.some(isNullish)) {
+            throw cannot('$all without an array of values');
+          }
+          const wanted = operand.map(hashes);
+          if (wanted.some((each) => each.length > 1) && !leaf.elements) {
+            throw cannot('$all, while "searchKey" is a list');
+          }
+          if (leaf.elements && isPositional(lastSegment(key))) {
+            // One position holds one value, not an array.
+            if (wanted.length !== 1) {
+              throw cannot('$all with several values for one position');
+            }
+            among(wanted[0]);
+            break;
+          }
+          onIndex.$all = wanted.map((each) =>
+            each.length === 1 ? each[0] : { $elemMatch: { $in: each } },
+          );
+          // MongoDB treats $all with one value as an equality.
+          if (several || operand.length === 1) {
+            operand.forEach((value) => found?.push({ path: key, leaf, value }));
+          }
+          break;
+        }
+        case '$regex': {
+          if (!leaf.searchable) {
+            throw cannot('$regex');
+          }
+          const pattern = operand instanceof RegExp ? operand : undefined;
+          const flags = String(condition.$options ?? pattern?.flags ?? '');
+          Object.assign(onIndex, this.partCondition(leaf, pattern?.source ?? operand, flags));
+          found?.push({ path: key, leaf, value: operand, part: true });
+          break;
+        }
+        case '$options':
+          if (condition.$regex === undefined) {
+            throw cannot(operator);
+          }
+          break;
         default:
           throw cannot(operator);
       }
@@ -1415,9 +1753,121 @@ export class Engine {
     }
   }
 
+  /**
+   * Refuses `$` (the element that matched) in the paths of an update or a
+   * projection when the filter looks for a value of a searchable array. MongoDB
+   * then counts the position in the array of hashes. While documents written
+   * before the field was searchable have fewer hashes than values, that is
+   * another element, and an update would overwrite the wrong value.
+   */
+  checkPosition(filter: any, paths: string[]): void {
+    if (!paths.some((path) => /(?:^|\.)\$(?:\.|$)/.test(path))) {
+      return;
+    }
+    const conditionOn = (node: PathNode, part: any): Leaf | undefined => {
+      if (Array.isArray(part)) {
+        return part.map((each) => conditionOn(node, each)).find(Boolean);
+      }
+      if (!isRecord(part)) {
+        return undefined;
+      }
+      for (const [key, value] of Object.entries(part)) {
+        const relation = key.startsWith('$') ? undefined : relate(node, key);
+        const found =
+          relation === undefined
+            ? conditionOn(node, value)
+            : relation.kind === 'leaf'
+              ? relation.leaf.elements && relation.leaf.searchable
+                ? relation.leaf
+                : undefined
+              : relation.kind === 'ancestor'
+                ? conditionOn(relation.node, value)
+                : undefined;
+        if (found) {
+          return found;
+        }
+      }
+      return undefined;
+    };
+    const leaf = conditionOn(this.paths.root, raw(filter));
+    if (leaf) {
+      throw new UnsupportedOperationError(
+        `"$" cannot be used with a filter on "${leaf.path}", an encrypted array of values: its position ` +
+          'could be that of another element. Read the document and write it back, or name the position by number.',
+      );
+    }
+  }
+
+  /**
+   * The condition for a pattern on the start or end of a value: `/^017/` with
+   * `prefix: 3`, `/5678$/` with `suffix: 4`. Anything else is refused, since
+   * it could only be answered by decrypting every document.
+   */
+  private partCondition(leaf: Leaf, source: unknown, flags: string): Record<string, any> {
+    const { normalize, prefix, suffix } = leaf.searchable!;
+    const pattern = typeof source === 'string' ? anchored(source) : undefined;
+    const examples = [
+      ...prefix.map((length) => `/^${'x'.repeat(length)}/ (${length} characters)`),
+      ...suffix.map((length) => `/${'x'.repeat(length)}$/ (${length} characters)`),
+    ];
+    const refuse = (why: string): never => {
+      throw new UnsupportedOperationError(
+        examples.length > 0
+          ? `The encrypted field "${leaf.path}" cannot be queried with this regular expression: ${why}. ` +
+              `Possible: ${examples.join(', ')}, and equality.`
+          : `The encrypted field "${leaf.path}" can only be queried for equality ($eq, $ne, $in, $nin, $all), not ` +
+              'with a regular expression. To search the start or end of the value, set "prefix" or "suffix" in "searchable".',
+      );
+    };
+    if (!pattern) {
+      return refuse('encrypted values cannot be matched by pattern');
+    }
+    const apply = (text: string): unknown => (normalize ? normalize(text) : text);
+    if (/[^siu]/.test(flags)) {
+      return refuse(`the flags "${flags}" are not supported`);
+    }
+    const { kind } = pattern;
+    if (
+      flags.includes('i') &&
+      apply(pattern.text.toLowerCase()) !== apply(pattern.text.toUpperCase())
+    ) {
+      return refuse('to ignore case, use "normalize" (such as toLowerCase)');
+    }
+    const text = apply(pattern.text);
+    const length = typeof text === 'string' ? Array.from(text).length : 0;
+    if (!(kind === 'prefix' ? prefix : suffix).includes(length)) {
+      return refuse(`it is for ${length} characters at the ${kind === 'prefix' ? 'start' : 'end'}`);
+    }
+    // $elemMatch: next to other conditions, all about the one hash array.
+    const hashes = this.ring.partIndexes(leaf.path, `${kind}:${length}`, text as string);
+    return { $elemMatch: { $in: hashes } };
+  }
+
   // -------------------------------------------------------------------------
   // Existing data
   // -------------------------------------------------------------------------
+
+  /**
+   * Calls `visit` for every stored value of an encrypted field (each element,
+   * for arrays of values), with what its form says. Nothing is decrypted, so
+   * values of deleted keys count too.
+   */
+  inspect(stored: any, visit: (path: string, form: ValueForm) => void): void {
+    const legacy = (value: string): boolean =>
+      this.tenant === undefined && this.ring.isLegacy(value);
+    walk(this.paths.root, stored, (leaf, _container, _key, value) => {
+      // Version 1 stored some arrays one encrypted element at a time; any
+      // other array in a field that holds one value is that (plain) value.
+      const perElement =
+        Array.isArray(value) &&
+        (leaf.elements || value.some((item) => typeof item === 'string' && legacy(item)));
+      for (const item of perElement ? value : [value]) {
+        if (item !== null && item !== undefined) {
+          visit(leaf.path, valueForm(item) ?? { v1: typeof item === 'string' && legacy(item) });
+        }
+      }
+    });
+  }
 
   /**
    * Looks at a stored document and returns what to write so that every
@@ -1425,9 +1875,7 @@ export class Engine {
    * or `undefined` if nothing has to change. `expected` holds the values the
    * changes are based on, to detect a document that changed meanwhile.
    */
-  planReencryption(
-    stored: any,
-  ): { set: Record<string, unknown>; expected: Record<string, unknown> } | undefined {
+  planReencryption(stored: any): StoredChange | undefined {
     return this.withDocument(
       isRecord(stored) ? stored._id : undefined,
       () => this.planFor(stored),
@@ -1435,9 +1883,7 @@ export class Engine {
     );
   }
 
-  private planFor(
-    stored: any,
-  ): { set: Record<string, unknown>; expected: Record<string, unknown> } | undefined {
+  private planFor(stored: any): StoredChange | undefined {
     const set: Record<string, unknown> = {};
     const expected: Record<string, unknown> = {};
 
@@ -1477,8 +1923,19 @@ export class Engine {
           visit(child, current, `${path}.`);
           continue;
         }
+        // Writes the hash if it is not that of the value, and only while the
+        // document still has this value: one that was changed in the meantime
+        // would get the hash of its old value.
+        const rehash = (plain: unknown): void => {
+          const info = leaf.searchable;
+          const hash = info && this.storedHash(leaf, plain);
+          if (info && hash !== undefined && !sameHash(value[info.indexKey], hash)) {
+            set[prefix + info.indexKey] = hash;
+            expected[path] ??= current;
+          }
+        };
         if (leaf.elements && Array.isArray(current)) {
-          current.forEach((element, index) => rewrite(leaf, element, `${path}.${index}`));
+          rehash(current.map((element, index) => rewrite(leaf, element, `${path}.${index}`)));
           continue;
         }
         if (Array.isArray(current) && current.some((element) => this.ring.isLegacy(element))) {
@@ -1488,24 +1945,84 @@ export class Engine {
           expected[path] = current;
           continue;
         }
-        const plain = rewrite(leaf, current, path);
-        if (leaf.searchable) {
-          const index = this.searchValue(leaf, plain);
-          if (value[leaf.searchable.indexKey] !== index) {
-            set[prefix + leaf.searchable.indexKey] = index;
-            // The hash is of this stored value: only write it while the
-            // document still has that value, or a document changed in the
-            // meantime would get the hash of its old value.
-            if (!(path in expected)) {
-              expected[path] = current;
-            }
-          }
-        }
+        rehash(rewrite(leaf, current, path));
       }
     };
 
     visit(this.paths.root, stored, '');
     return Object.keys(set).length > 0 ? { set, expected } : undefined;
+  }
+
+  /**
+   * Looks at a stored document and returns what to write so that the fields
+   * (all of them, or those in `only`) hold their plain values and have no
+   * blind index, or `undefined` if nothing has to change. The reverse of
+   * {@link planReencryption}, with the same `expected`.
+   */
+  planDecryption(stored: any, only?: ReadonlySet<string>): StoredChange | undefined {
+    return this.withDocument(
+      isRecord(stored) ? stored._id : undefined,
+      () => this.plainPlanFor(stored, only),
+      this.tenantOf(stored),
+    );
+  }
+
+  private plainPlanFor(stored: any, only?: ReadonlySet<string>): StoredChange | undefined {
+    const set: Record<string, unknown> = {};
+    const unset: Record<string, ''> = {};
+    const expected: Record<string, unknown> = {};
+
+    // Plain values are left as they are: a run can be repeated or resumed.
+    const reveal = (leaf: Leaf, value: unknown, path: string): void => {
+      const plain = this.ring.decrypt(value, false, leaf.path, () => this.currentBinding());
+      if (plain !== value) {
+        set[path] = plain;
+        expected[path] = value;
+      }
+    };
+
+    const visit = (node: PathNode, value: any, prefix: string): void => {
+      if (value === null || typeof value !== 'object') {
+        return;
+      }
+      if (Array.isArray(value)) {
+        value.forEach((element, index) => visit(node, element, `${prefix}${index}.`));
+        return;
+      }
+      for (const [key, child] of node.children) {
+        const current = value[key];
+        const path = prefix + key;
+        const leaf = child.leaf;
+        if (!leaf) {
+          visit(child, current, `${path}.`);
+          continue;
+        }
+        if (only && !only.has(leaf.path)) {
+          continue;
+        }
+        if (Array.isArray(current)) {
+          // Arrays of values, and the arrays version 1 stored that way.
+          current.forEach((element, index) => reveal(leaf, element, `${path}.${index}`));
+        } else if (current !== undefined && current !== null) {
+          reveal(leaf, current, path);
+        }
+        // Also the hash of a field that was searchable once and is not now;
+        // then only what looks like one, not a field the application named so.
+        const indexKey = key + BLIND_INDEX_SUFFIX;
+        const hash = value[indexKey];
+        if (leaf.searchable ? hash !== undefined : isHash(hash)) {
+          unset[prefix + indexKey] = '';
+          // Only while the document still has the value looked at here: one
+          // that was changed meanwhile has a hash of its own to keep.
+          expected[path] = current ?? null;
+        }
+      }
+    };
+
+    visit(this.paths.root, stored, '');
+    return Object.keys(set).length + Object.keys(unset).length > 0
+      ? { set, unset, expected }
+      : undefined;
   }
 }
 

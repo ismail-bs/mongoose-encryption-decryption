@@ -29,11 +29,15 @@ export default mongooseEncryptionDecryption;
 export type {
   EncryptionOptions,
   EncryptionStatics,
+  EncryptionStatus,
+  EncryptionStatusOptions,
+  FieldStatus,
+  DecryptAllOptions,
   ReencryptOptions,
   ReencryptResult,
   TenantKeysOption,
 } from './plugin';
-export type { KeyInput, LegacyOptions, WriteFormat } from './crypto';
+export type { KeyInput, LegacyOptions, SearchKeyInput, WriteFormat } from './crypto';
 export type { SearchableOptions } from './paths';
 export { generateKey } from './crypto';
 export { createFieldCipher } from './cipher';
@@ -41,6 +45,7 @@ export type { FieldCipher, FieldCipherOptions } from './cipher';
 export { createKeyProvider, createTenantKeyProvider } from './keys';
 export { DiagnosticChannels } from './diagnostics';
 export type {
+  DecryptAllEvent,
   DecryptEvent,
   DecryptErrorEvent,
   KeysLoadedEvent,

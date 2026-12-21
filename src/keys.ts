@@ -16,11 +16,11 @@
  *   application that already has its keys) and is reported.
  * - A new set is checked by every user of the provider before it is used, so
  *   a malformed key or a missing search key never replaces working keys.
- * - The search key cannot change while running: every stored search hash
- *   depends on it, so a change would silently break equality queries.
+ * - The search key can only change through a list that still has the old one:
+ *   every stored search hash depends on it.
  * - Key material is kept only in memory and never appears in messages.
  */
-import { hideKeys, KeyInput, KeyRing, parseKey } from './crypto';
+import { hideKeys, KeyInput, KeyRing, parseSearchKeys, SearchKeyInput } from './crypto';
 import { DiagnosticChannels, KeysLoadedEvent, KeysLoadFailedEvent, publish } from './diagnostics';
 import { EncryptionConfigError, KeysUnavailableError } from './errors';
 import { warn, WarningCodes } from './warnings';
@@ -36,10 +36,12 @@ export interface KeyMaterial {
   /** Encryption keys, as for the `keys` option. */
   keys: KeyInput[];
   /**
-   * Key of the search hashes (32 random bytes). It cannot change while the
-   * process runs; leave it out of later loads, or return the same one.
+   * Key of the search hashes (32 random bytes). Leave it out of later loads
+   * to keep it. To change it, return a list, the new key first and the old
+   * one after it, until `reencryptAll()` has run (see docs/QUERYING.md): a
+   * load that drops the key of the stored hashes is refused.
    */
-  searchKey?: Buffer | string;
+  searchKey?: SearchKeyInput;
 }
 
 /**
@@ -95,7 +97,7 @@ export interface KeyProvider {
 
 interface Loaded {
   keys: KeyInput[];
-  searchKey?: Buffer | string;
+  searchKey?: SearchKeyInput;
   /** Changes with every successful load, so users rebuild their key ring. */
   version: number;
 }
@@ -230,11 +232,15 @@ class Provider implements KeyProvider {
       if (next.searchKey === undefined) {
         next.searchKey = previous.searchKey;
       } else if (
-        !parseKey(next.searchKey, '"searchKey"').equals(parseKey(previous.searchKey, '"searchKey"'))
+        !parseSearchKeys(next.searchKey).some((key) =>
+          key.equals(parseSearchKeys(previous.searchKey as SearchKeyInput)[0]),
+        )
       ) {
+        // The key that has been making the hashes must stay in the list, or
+        // every document written with it could no longer be found.
         throw new EncryptionConfigError(
-          'The search key changed while running. Every stored search hash depends on it: keep the ' +
-            'old one, or restart with the new one and run reencryptAll().',
+          'The search key changed while running, and the old one is not in the list. Every stored ' +
+            'search hash depends on it: return searchKey: [newKey, oldKey] until reencryptAll() has run.',
         );
       }
     }
@@ -278,7 +284,7 @@ class Provider implements KeyProvider {
   }
 }
 
-function normalize(result: unknown): { keys: KeyInput[]; searchKey?: Buffer | string } {
+function normalize(result: unknown): { keys: KeyInput[]; searchKey?: SearchKeyInput } {
   const material: any = Array.isArray(result) ? { keys: result } : result;
   if (material === null || typeof material !== 'object' || !Array.isArray(material.keys)) {
     throw new EncryptionConfigError(
@@ -295,7 +301,9 @@ function normalize(result: unknown): { keys: KeyInput[]; searchKey?: Buffer | st
     keys: material.keys.map((input: KeyInput) =>
       input !== null && typeof input === 'object' ? { ...input, key: copy(input.key) } : input,
     ),
-    searchKey: copy(material.searchKey),
+    searchKey: Array.isArray(material.searchKey)
+      ? material.searchKey.map(copy)
+      : copy(material.searchKey),
   };
 }
 
@@ -472,7 +480,7 @@ export interface TenantKeyProvider {
 /** The cached keys of one tenant. The object identity changes with every load. */
 export interface TenantMaterial {
   keys: KeyInput[];
-  searchKey?: Buffer | string;
+  searchKey?: SearchKeyInput;
   loadedAt: number;
 }
 
