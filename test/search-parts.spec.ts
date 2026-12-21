@@ -44,7 +44,7 @@ test('random values and patterns give what they give on plain data', async () =>
     }));
     await M.create(docs);
     await P.create(docs);
-    const escape = (s: string) => s.replace(/[.]/g, '\\.');
+    const escape = (s: string) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
     const condition = (): any => {
       const start = `^${escape(text(3))}`;
       const end = `${escape(text(r.pick([3, 4])))}$`;
