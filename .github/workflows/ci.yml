@@ -152,3 +152,42 @@ jobs:
       - run: node scripts/clean-room.mjs
         env:
           MED_TEST_MONGODB_URI: mongodb://127.0.0.1:27017/med_cleanroom?directConnection=true
+
+  runtimes:
+    name: Bun, Deno, Next.js, bundlers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: yarn
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: npm run build
+      - run: node scripts/runtimes.mjs
+
+  # The package has no native code and no paths of its own; this shows it. The
+  # test files are those that need no MongoDB (ciphers, keys, query rewriting).
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: yarn
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      # Not with npx: the .cmd files Yarn 1 writes look for the tool relative to
+      # the current folder when npx starts them, and do not find it.
+      - run: node node_modules/vitest/vitest.mjs run cli compat-layer crypto engine golden input-validation legacy-driver property
+      # The steps of "npm run build", which uses rm.
+      - run: node node_modules/typescript/bin/tsc -p tsconfig.build.json && node scripts/write-esm-entry.js
+      - run: node scripts/runtimes.mjs --only node,webpack,rollup,vite-ssr,next16
