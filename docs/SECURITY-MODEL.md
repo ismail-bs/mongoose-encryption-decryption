@@ -87,6 +87,33 @@ that must not hold plaintext; it requires `lean()` so the encrypted values
 cannot be saved back and encrypted twice. See
 [ADR 0015](ARCHITECTURE.md#adr-0015).
 
+### Other Mongoose plugins
+
+Encryption sits in front of the collection of the model. Another plugin can
+put something of its own there (a tenant guard, a query logger). Encryption
+works with it in both orders of registration, and a value is encrypted once.
+The collection is checked when the model is made, right after that, and
+before every operation, also with Mongoose 9's `{ middleware: false }`. If
+the other plugin has taken encryption away, it is put back. If that is not
+possible (the property cannot be changed), `mongoose.model()` or the
+operation fails with `EncryptionConfigError`, and nothing is stored.
+
+What this cannot cover:
+
+- Calls on `Model.collection` itself run no Mongoose hook. If another plugin
+  replaces the collection of a finished model, or locks it after this plugin
+  has run, such a call can store plain text without an error until the next
+  operation through the model checks it. The same goes for a base model
+  without this plugin whose discriminator has it.
+- A plugin whose own object passes some calls to the real collection,
+  around the one it was given.
+- An object in front of the encrypting collection that is not a `Proxy` and
+  hides properties it does not know. Values are then encrypted twice: still
+  readable with that plugin in place, but not without it.
+
+To notice plain values however they got there, use `encryptionStatus()` and
+`requireEncrypted: true`. See [ADR 0022](ARCHITECTURE.md#adr-0022).
+
 ## Cryptography
 
 - **v2 values:** AES-256-GCM (Node.js `crypto`, OpenSSL), 96-bit random

@@ -17,7 +17,7 @@
  * @since 2.0.0
  */
 export const ErrorCodes = {
-  /** The plugin options are invalid. Thrown at `schema.plugin()` time. */
+  /** The plugin options are invalid, or encryption cannot work on this model. */
   CONFIG: 'ERR_MED_CONFIG',
   /** A value could not be encrypted (for example it cannot be serialized). */
   ENCRYPT: 'ERR_MED_ENCRYPT',
@@ -70,7 +70,12 @@ export class EncryptionError extends Error {
 
 /**
  * The plugin options are wrong: a missing or malformed key, an unknown field,
- * a clash between fields. Thrown when `schema.plugin()` runs, never later.
+ * a clash between fields. Thrown when `schema.plugin()` runs.
+ *
+ * Also thrown when a model is made, or by an operation on it, when encryption
+ * cannot work there: for example when another Mongoose plugin has replaced
+ * the collection of the model in a way that cannot be undone. The operation
+ * is stopped before anything is stored.
  *
  * Code: `ERR_MED_CONFIG`.
  *

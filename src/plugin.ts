@@ -628,6 +628,15 @@ function checkDeclaredUpdate(uses: DeclaredCheck[], update: any): void {
   }
 }
 
+/**
+ * Marks a hook as one of Mongoose's own, so `{ middleware: false }` (Mongoose
+ * 9), which skips the hooks of applications, does not skip the check that the
+ * collection encrypts. In a Mongoose without this mark, it is an ordinary hook.
+ */
+function alwaysRun<F extends (...args: any[]) => void>(hook: F): F {
+  return Object.assign(hook, { [Symbol.for('mongoose:built-in-middleware')]: true });
+}
+
 const QUERY_ONLY = { query: true, document: false } as const;
 const QUERY_HOOKS = [
   'find',
@@ -658,6 +667,30 @@ let sequence = 0;
 const registryCache = new WeakMap<object, Instance[]>();
 /** The collections this plugin has put in front of the real ones. */
 const proxied = new WeakMap<object, object>();
+
+/**
+ * An encrypting collection answers this property with itself. Another plugin
+ * can put its own proxy in front of ours; the question passes through it, so
+ * values are not encrypted a second time.
+ */
+const ENCRYPTING = Symbol('mongoose-encryption-decryption#collection');
+
+/** The encrypting collection that `value` is, or leads to; else `undefined`. */
+function encryptingCollection(value: any): object | undefined {
+  if (value === null || typeof value !== 'object') {
+    return undefined;
+  }
+  if (proxied.has(value)) {
+    return value;
+  }
+  try {
+    // Checked, because a proxy can answer every name with something.
+    const found = value[ENCRYPTING];
+    return found !== null && typeof found === 'object' && proxied.has(found) ? found : undefined;
+  } catch {
+    return undefined; // it refuses names it does not know: not known to encrypt
+  }
+}
 
 function instancesOf(schema: any): Instance[] {
   if (!schema?.statics) {
@@ -1920,6 +1953,9 @@ function createProxy(target: any, model: any): any {
 
   const proxy = new Proxy(target, {
     get(_target, property) {
+      if (property === ENCRYPTING) {
+        return proxy;
+      }
       let method = methods.get(property);
       if (method) {
         return method;
@@ -1967,9 +2003,208 @@ export function checkVersion(version: unknown): void {
   }
 }
 
+/** The symbol under which the prototype of a model keeps the collection for `save()`. */
+const COLLECTION_SYMBOL = 'mongoose#Model#collection';
+
+/** The getters this plugin has defined: what they return always encrypts. */
+const encryptingGetters = new WeakSet<object>();
+
+type Place = readonly [owner: any, key: string | symbol];
+const placesCache = new WeakMap<object, Place[]>();
+
+/** The property as it is found on the object or on what it inherits from. */
+function inheritedDescriptor(owner: any, key: string | symbol): PropertyDescriptor | undefined {
+  for (let holder = owner; holder; holder = Object.getPrototypeOf(holder)) {
+    const descriptor = Object.getOwnPropertyDescriptor(holder, key);
+    if (descriptor) {
+      return descriptor;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The places where Mongoose 6 to 9 read the collection of a model: on the
+ * model and on its prototype. Only these are ever read through a getter:
+ * other getters of the prototype belong to the fields of the schema and fail
+ * without a document. Inherited places count too: a model derived from
+ * another one can get its collection from a getter of the first.
+ */
+function placesOf(model: any): Place[] {
+  let places = placesCache.get(model);
+  if (!places) {
+    places = [
+      [model, 'collection'],
+      [model, '$__collection'],
+    ];
+    const { prototype } = model;
+    const fields = model.schema?.tree ?? {};
+    for (const key of ['collection', '$collection']) {
+      if (!Object.prototype.hasOwnProperty.call(fields, key)) {
+        places.push([prototype, key]);
+      }
+    }
+    for (let holder = prototype; holder; holder = Object.getPrototypeOf(holder)) {
+      const symbol = Object.getOwnPropertySymbols(holder).find(
+        (key) => key.description === COLLECTION_SYMBOL,
+      );
+      if (symbol) {
+        places.push([prototype, symbol]);
+        break;
+      }
+    }
+    placesCache.set(model, places);
+  }
+  return places;
+}
+
+/** Whether what Mongoose reads at this place encrypts (or is no collection). */
+function isEncrypting([owner, key]: Place): boolean {
+  const getter = Object.getOwnPropertyDescriptor(owner, key)?.get;
+  if (getter && encryptingGetters.has(getter)) {
+    return true;
+  }
+  try {
+    const value = owner[key];
+    return value === null || typeof value !== 'object' || encryptingCollection(value) !== undefined;
+  } catch {
+    return false; // a getter that needs more context: checked when it is used
+  }
+}
+
+/** The encrypting collections made for each model, by the collection they are in front of. */
+const collectionsOf = new WeakMap<object, WeakMap<object, any>>();
+
+/** `value` with encryption in front, or as it is when it encrypts already. */
+function withEncryption(value: any, model: any): any {
+  if (value === null || typeof value !== 'object' || encryptingCollection(value)) {
+    return value;
+  }
+  let made = collectionsOf.get(model);
+  if (!made) {
+    made = new WeakMap();
+    collectionsOf.set(model, made);
+  }
+  let proxy = made.get(value);
+  if (!proxy) {
+    proxy = createProxy(value, model);
+    made.set(value, proxy);
+  }
+  return proxy;
+}
+
+/** The model that an object belongs to: itself, or that of the prototype or document. */
+function modelOf(receiver: any, fallback: any): any {
+  const found = typeof receiver === 'function' ? receiver : receiver?.constructor;
+  return typeof found === 'function' && instancesFor(found).length > 0 ? found : fallback;
+}
+
+/** Makes one place give an encrypting collection, whatever it holds or is assigned. */
+function encryptPlace([owner, key]: Place, model: any): void {
+  const descriptor = inheritedDescriptor(owner, key);
+  const inner = descriptor?.get || descriptor?.set ? descriptor : undefined;
+  let get: (this: any) => any;
+  let set: ((this: any, value: any) => void) | undefined;
+  if (inner) {
+    // Another plugin has put a getter here. Its value is checked on every
+    // read, because it can be a different collection each time. Taking the
+    // value once, or leaving the getter alone (as 2.1.0 did), would let plain
+    // text through.
+    get = function () {
+      return withEncryption(inner.get?.call(this), model);
+    };
+    set =
+      inner.set &&
+      function (value) {
+        inner.set!.call(this, value);
+      };
+  } else {
+    // An accessor, not a plain value: Mongoose 6 assigns a new, unwrapped
+    // collection to `$__collection` when it creates the collection
+    // (Model.createCollection, run by autoCreate). Without this, writes after
+    // that assignment (bulkWrite, insertMany) would go to the database
+    // unencrypted.
+    let current = withEncryption(owner[key], model);
+    get = () => current;
+    set = function (value) {
+      if (this === owner) {
+        current = withEncryption(value, model);
+        return;
+      }
+      // An object that inherits this property, such as the same model on
+      // another collection (`mongoose.model(name, undefined, collection)`).
+      // It gets a property of its own, as it would without this accessor.
+      // Up to 2.1.0 this changed the collection of the first model, and of
+      // every other model derived from it.
+      Object.defineProperty(this, key, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value,
+      });
+      encryptPlace([this, key], modelOf(this, model));
+    };
+  }
+  // Not possible on a property that is not configurable: the caller checks.
+  if (
+    Reflect.defineProperty(owner, key, {
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? true,
+      get,
+      set,
+    })
+  ) {
+    encryptingGetters.add(get);
+  }
+}
+
+/**
+ * Puts the encrypting collection in every place of the model that does not
+ * have it. Returns whether all of them have it now.
+ */
+function encryptPlaces(model: any): boolean {
+  const places = placesOf(model);
+  if (places.every(isEncrypting)) {
+    return true;
+  }
+  // Something else may have kept the same collection under another name.
+  const holders = ['$__collection', 'collection'].map((key) => {
+    try {
+      return model[key];
+    } catch {
+      return undefined; // a getter that needs more context
+    }
+  });
+  for (const owner of [model, model.prototype]) {
+    for (const key of owner ? Reflect.ownKeys(owner) : []) {
+      const value = Object.getOwnPropertyDescriptor(owner, key)?.value;
+      if (
+        value !== null &&
+        typeof value === 'object' &&
+        holders.includes(value) &&
+        !encryptingCollection(value) &&
+        !places.some((place) => place[0] === owner && place[1] === key)
+      ) {
+        encryptPlace([owner, key], model);
+      }
+    }
+  }
+  for (const place of places) {
+    if (!isEncrypting(place)) {
+      encryptPlace(place, model);
+    }
+  }
+  return places.every(isEncrypting);
+}
+
 /**
  * Puts the encrypting collection in front of the collection of a model, in
- * every place where Mongoose keeps a reference to it.
+ * every place where Mongoose keeps a reference to it. Runs when a model is
+ * made and before each operation, because another plugin can replace the
+ * collection at any time.
+ *
+ * Fails closed: when a place cannot be changed, the operation is refused, so
+ * nothing is stored unencrypted.
  */
 function wrapModel(model: any): void {
   if (typeof model !== 'function') {
@@ -1977,36 +2212,13 @@ function wrapModel(model: any): void {
   }
   checkVersion(model.base?.version);
   registerBson(model.base?.mongo?.BSON);
-  const original = model.$__collection ?? model.collection;
-  if (original && !proxied.has(original)) {
-    const proxy = createProxy(original, model);
-    for (const owner of [model, model.prototype]) {
-      if (!owner) {
-        continue;
-      }
-      for (const key of Reflect.ownKeys(owner)) {
-        const descriptor = Object.getOwnPropertyDescriptor(owner, key);
-        if (descriptor && 'value' in descriptor && descriptor.value === original) {
-          // An accessor, not a plain value: Mongoose 6 assigns a new,
-          // unwrapped collection to `$__collection` when it creates the
-          // collection (Model.createCollection, run by autoCreate). Without
-          // this, writes after that assignment (bulkWrite, insertMany) would
-          // go to the database unencrypted.
-          let current = proxy;
-          Object.defineProperty(owner, key, {
-            configurable: true,
-            enumerable: descriptor.enumerable,
-            get: () => current,
-            set: (value: any) => {
-              current =
-                value !== null && typeof value === 'object' && !proxied.has(value)
-                  ? createProxy(value, model)
-                  : value;
-            },
-          });
-        }
-      }
-    }
+  if (!encryptPlaces(model)) {
+    throw new EncryptionConfigError(
+      `The collection of the model "${model.modelName}" does not encrypt: another Mongoose plugin has ` +
+        'replaced it with a property that cannot be changed. The operation was stopped, so nothing ' +
+        'is stored unencrypted. Remove that plugin, or make it define the property with ' +
+        '"configurable: true".',
+    );
   }
 
   // The base model of a discriminator reads and writes the same documents.
@@ -2014,7 +2226,7 @@ function wrapModel(model: any): void {
   // looked at again right after, and on every later call.
   const wrapBase = (): void => {
     const base = model.baseModelName ? model.db?.models?.[model.baseModelName] : undefined;
-    if (base && base !== model && !proxied.has(base.$__collection ?? base.collection)) {
+    if (base && base !== model && !placesOf(base).every(isEncrypting)) {
       wrapModel(base);
     }
   };
@@ -2023,7 +2235,13 @@ function wrapModel(model: any): void {
     return;
   }
   visited.add(model);
-  queueMicrotask(wrapBase);
+  queueMicrotask(() => {
+    wrapBase();
+    // A plugin registered after this one runs after this one. What it put in
+    // front is looked at here, for `Model.collection`, which has no hooks. A
+    // place that cannot be changed is reported by the first operation.
+    encryptPlaces(model);
+  });
   checkSchema(model.schema);
 
   wrapConnectionBulkWrite(model.db);
@@ -2042,11 +2260,65 @@ function wrapModel(model: any): void {
       model[name] = wrapped;
     }
   }
+  checkBeforeBulkWrite(model);
+  bindInsertMany(model);
   if (model.discriminators) {
     for (const child of Object.values(model.discriminators)) {
       wrapModel(child);
     }
   }
+}
+
+/**
+ * Mongoose 6 to 8 tie `insertMany()` to the model it was compiled for as soon
+ * as the schema has a hook for it, which this plugin adds. A model derived
+ * from that one (`mongoose.model(name, undefined, collection)`) inherits the
+ * function, and its documents went to the collection of the first model. It
+ * gets a function of its own, made the way Mongoose makes it.
+ */
+function bindInsertMany(model: any): void {
+  const plain = model.base?.Model?.$__insertMany; // gone in Mongoose 9
+  if (
+    typeof plain === 'function' &&
+    typeof model.hooks?.createWrapper === 'function' &&
+    !Object.prototype.hasOwnProperty.call(model, '$__insertMany')
+  ) {
+    model.$__insertMany = model.hooks.createWrapper('insertMany', plain, model, {
+      useErrorHandlers: true,
+      numCallbackParams: 1,
+    });
+  }
+}
+
+/**
+ * Mongoose runs hooks for `Model.bulkWrite()` since 8.2 (checked: 8.1.0 does
+ * not). Before that nothing would look at the collection first, so the
+ * function of the model does it.
+ */
+function checkBeforeBulkWrite(model: any): void {
+  const [major, minor] = String(model.base?.version).split('.').map(Number);
+  if (!(major < 8 || (major === 8 && minor < 2))) {
+    return;
+  }
+  const own = Object.getOwnPropertyDescriptor(model, 'bulkWrite')?.value;
+  Object.defineProperty(model, 'bulkWrite', {
+    configurable: true,
+    enumerable: own !== undefined,
+    writable: true,
+    value: function bulkWrite(this: any, ...args: any[]) {
+      try {
+        wrapModel(this);
+      } catch (error) {
+        const callback = args[args.length - 1]; // Mongoose 6
+        if (typeof callback === 'function') {
+          process.nextTick(callback, error);
+          return undefined;
+        }
+        return Promise.reject(error);
+      }
+      return (own ?? Object.getPrototypeOf(model).bulkWrite).apply(this, args);
+    },
+  });
 }
 
 /**
@@ -2200,10 +2472,16 @@ const SUBDOCUMENT_MESSAGE =
   'Add it to the schema of the model instead, and list the fields with their full path, ' +
   'for example "contacts.phone".';
 
-/** The real collection of a model, without encryption. */
+/**
+ * The collection of a model below the encryption, for reading and writing
+ * stored values. Something another plugin put in front of the encrypting
+ * collection is skipped too: through it, `reencryptAll()` would encrypt
+ * values that are encrypted already.
+ */
 function realCollection(model: any): any {
   const collection = model.$__collection ?? model.collection;
-  return proxied.get(collection) ?? collection;
+  const encrypting = encryptingCollection(collection);
+  return encrypting ? proxied.get(encrypting) : collection;
 }
 
 /**
@@ -3020,7 +3298,8 @@ export function mongooseEncryptionDecryption(schema: any, options: EncryptionOpt
 
   // -------------------------------------------------------------------------
   // Hooks. They do not encrypt. They make sure that the model in use has the
-  // encrypting collection, however its schema got to it, and prepare arrays.
+  // encrypting collection, however its schema got to it and whatever another
+  // plugin did to it (or refuse the operation), and prepare arrays.
   // -------------------------------------------------------------------------
 
   function refuseSubdocument(doc: any): void {
@@ -3035,6 +3314,42 @@ export function mongooseEncryptionDecryption(schema: any, options: EncryptionOpt
 
   schema.on('init', wrapModel);
 
+  // The check of the collection comes first, in hooks of its own.
+  const checkQuery = alwaysRun(function (this: any) {
+    wrapModel(this.model);
+    // A query keeps the collection it was created with.
+    const collection = this.model.$__collection;
+    if (this.mongooseCollection && !encryptingCollection(this.mongooseCollection)) {
+      this.mongooseCollection = collection;
+    }
+    if (this._collection?.collection && !encryptingCollection(this._collection.collection)) {
+      this._collection.collection = collection;
+    }
+  });
+  schema.pre(QUERY_HOOKS as any, QUERY_ONLY, checkQuery);
+  schema.pre(['update', 'remove'] as any, QUERY_ONLY, checkQuery); // Mongoose 6
+  const checkModel = alwaysRun(function (this: any, first: any) {
+    wrapModel(this);
+    if (typeof first === 'function') {
+      first();
+    }
+  });
+  schema.pre('insertMany', checkModel);
+  schema.pre('bulkWrite', checkModel); // before Mongoose 8.2: checkBeforeBulkWrite
+  schema.pre(
+    'aggregate',
+    alwaysRun(function (this: any) {
+      wrapModel(typeof this.model === 'function' ? this.model() : this._model);
+    }),
+  );
+  schema.pre(
+    'save',
+    alwaysRun(function (this: any) {
+      refuseSubdocument(this);
+      wrapModel(this.constructor);
+    }),
+  );
+
   schema.pre('validate', function (this: any) {
     refuseSubdocument(this);
   });
@@ -3045,6 +3360,8 @@ export function mongooseEncryptionDecryption(schema: any, options: EncryptionOpt
 
   schema.pre('save', function (this: any) {
     refuseSubdocument(this);
+    // Again: with a method named "save" on the schema, Mongoose leaves out
+    // the hook above, as it does with its own.
     wrapModel(this.constructor);
     for (const each of instancesOf(this.$__schema ?? this.schema)) {
       each.engine.normalizeArrays(this);
@@ -3052,15 +3369,6 @@ export function mongooseEncryptionDecryption(schema: any, options: EncryptionOpt
   });
 
   schema.pre(QUERY_HOOKS as any, QUERY_ONLY, function (this: any) {
-    wrapModel(this.model);
-    // A query keeps the collection it was created with.
-    const collection = this.model.$__collection;
-    if (this.mongooseCollection && !proxied.has(this.mongooseCollection)) {
-      this.mongooseCollection = collection;
-    }
-    if (this._collection?.collection && !proxied.has(this._collection.collection)) {
-      this._collection.collection = collection;
-    }
     // Encrypted results must stay plain objects: a Mongoose document of
     // them could be saved, and its encrypted text would then be encrypted
     // again as if it were the value (data that no key reads back).
@@ -3085,23 +3393,5 @@ export function mongooseEncryptionDecryption(schema: any, options: EncryptionOpt
         );
       }
     }
-  });
-
-  schema.pre('insertMany', function (this: any, first: any) {
-    wrapModel(this);
-    if (typeof first === 'function') {
-      first();
-    }
-  });
-
-  schema.pre('bulkWrite', function (this: any, first: any) {
-    wrapModel(this);
-    if (typeof first === 'function') {
-      first();
-    }
-  });
-
-  schema.pre('aggregate', function (this: any) {
-    wrapModel(typeof this.model === 'function' ? this.model() : this._model);
   });
 }
