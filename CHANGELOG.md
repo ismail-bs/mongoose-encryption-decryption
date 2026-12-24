@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.1
+
+### Patch Changes
+
+- 228ce87: **One model on several collections: reads, writes and deletes could go to the wrong collection.** With this plugin, `mongoose.model('User', undefined, 'users_b')` (also `connection.model()`) returned a model for `users_b`, but moved the first `User` model, and every other model made from it this way, to `users_b` as well (2.0.0 to 2.1.0). On Mongoose 8 and 9, `useConnection()` on a discriminator did the same to its base. An update or `deleteMany()` on the first model then changed or deleted documents of `users_b`. Values were always encrypted. Now each model keeps its own collection.
+
+  Check this if you use one model with several collections, for example one per customer: after the update, each model reads its own collection again. Documents that an earlier version wrote to the wrong collection stay there until you move them. They can be copied as they are; encrypted values are not tied to a collection.
+
+  `insertMany()` on such a model stored documents in the collection of the first model on Mongoose 6 to 8. This is a Mongoose problem that appears as soon as a schema has a hook for `insertMany`, which this plugin adds; it is avoided here.
+
+- 228ce87: **Security: fields could be stored in plain text next to certain other plugins.** If another Mongoose plugin replaces the model's collection (`Model.collection`) with a getter, and was registered before this one, 2.0.0 to 2.1.0 stored every field unencrypted, without an error. The same happened, whichever was registered first, in a model made from another one with `mongoose.model(name, undefined, collection)`, if the getter keeps a collection for each model. No published plugin that does this is known. Without such a plugin, nothing changes.
+
+  - Encryption now works with such plugins, whichever is registered first.
+  - Every operation first checks that encryption is in place. If another plugin has removed it, it is put back; if that is not possible, `mongoose.model()` or the operation fails with `EncryptionConfigError` (`ERR_MED_CONFIG`) and nothing is stored. Calls on `Model.collection` itself have no such check; see [Other Mongoose plugins](https://github.com/ismail-bs/mongoose-encryption-decryption/blob/main/docs/SECURITY-MODEL.md#other-mongoose-plugins).
+  - `reencryptAll()` encrypted values twice if another plugin had put a proxy in front of the collection after this one. It no longer does.
+
+  To check your data, run `Model.encryptionStatus()`: `plain` should be 0. If it is not, `Model.reencryptAll()` encrypts those values. If reads return text that starts with `med2.`, values were encrypted twice: take a backup, stop writes, then run `Model.decryptAll({ confirmPlaintext: true })` followed by `Model.reencryptAll()`. Between the two, some values are stored in plain text.
+
 ## 2.1.0
 
 ### Minor Changes
