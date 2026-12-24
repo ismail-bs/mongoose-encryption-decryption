@@ -42,7 +42,7 @@ flowchart LR
 | Module | Responsibility | Depends on |
 | --- | --- | --- |
 | `src/index.ts` | Public API surface only | all below (re-exports) |
-| `src/plugin.ts` | Validates options once at `schema.plugin()`; records each plugin use as a schema static (so it survives `clone()`, `add()`, discriminators); puts a proxy in front of the model's collection; defines the statics | engine, crypto, paths, errors, warnings |
+| `src/plugin.ts` | Validates options once at `schema.plugin()`; records each plugin use as a schema static (so it survives `clone()`, `add()`, discriminators); puts a proxy in front of the model's collection, and checks before every operation that it is still there ([ADR 0022](#adr-0022)); defines the statics | engine, crypto, paths, errors, warnings |
 | `src/engine.ts` | Pure rewriting of plain objects: encrypt a document, transform a filter / update / aggregation pipeline, decrypt results, plan re-encryption. Never mutates its input. Tracks the `_id` of the document in hand to bind values (`bindToDocument`), and its tenant (`tenantKeys`: the tenant field of the document, or an equality in the filter) to pick that tenant's key ring; gets the key ring through a function, so a key provider can replace it | crypto, paths, errors |
 | `src/crypto.ts` | `KeyRing`: v2 envelope (AES-256-GCM), v1 format (read always; write in rollback-safe mode), passphrase derivation, blind index (HMAC-SHA-256), value encoding with types | Node `crypto`, Mongoose's BSON (lazy, optional) |
 | `src/paths.ts` | Compiles the field list against the schema into a path tree, once; validates paths; adds blind-index indexes to the schema; derives the field list of `encryptAllExcept` | errors |
@@ -159,6 +159,7 @@ changed one is edited in place, with its date.
 - [ADR 0019: `encryptionStatus()`](#adr-0019)
 - [ADR 0020: Searching by the start or end of a value](#adr-0020)
 - [ADR 0021: Decrypted change streams](#adr-0021)
+- [ADR 0022: Other plugins in front of the collection](#adr-0022)
 
 <a id="adr-0001"></a>
 
@@ -214,7 +215,12 @@ passes one place.
 Depends on Mongoose internals (`$__collection`, `NativeCollection`), so every
 Mongoose line is tested in CI; Mongoose < 6.6 is refused with a clear error.
 Mongoose 6 reassigns `$__collection` after creating the collection, so the
-wrapper is an accessor that wraps whatever is assigned.
+wrapper is an accessor that wraps whatever is assigned. Models that Mongoose
+derives from another one (`mongoose.model(name, undefined, collection)`)
+inherit that accessor: an assignment through them makes a property of their
+own, as it would without the accessor (2.1.1; before, it changed the first
+model). On Mongoose 6 to 8 they also get an `insertMany` of their own, because
+Mongoose ties the inherited one to the first model once a hook exists.
 Access around the model (`connection.db.collection`) is not covered (documented).
 
 <a id="adr-0003"></a>
@@ -881,3 +887,43 @@ discriminators encrypt differently, without `fullDocument` to tell them apart.
 #### Trade-offs
 Not with `tenantKeys`: keys load asynchronously, per tenant, and an update
 event without `fullDocument` does not name its tenant.
+
+<a id="adr-0022"></a>
+
+### ADR 0022: Other plugins in front of the collection
+
+Status: accepted (2.1.1). Date: 2026-12-24. Extends [ADR 0002](#adr-0002).
+
+#### Context
+Up to 2.1.0, only plain properties that held the collection were replaced. If
+another plugin had put a getter there first, it was skipped, nothing checked
+the result, and every write stored plain text without an error. In the other
+order, `reencryptAll()` went through the other plugin's proxy and encrypted
+values twice.
+
+#### Decision
+- The places that hold the collection are known by name (`collection` and
+  `$__collection` on the model; `collection`, `$collection` and a symbol on
+  its prototype), also when they are inherited. Only these are read through a
+  getter: other getters of the prototype belong to schema fields and fail
+  without a document.
+- A getter found there is kept and wrapped. Its value is checked on every
+  read, because it can return a different collection each time.
+- An encrypting collection answers a private symbol with itself. The question
+  passes through the proxies of other plugins, so encryption is not added a
+  second time, and `reencryptAll()` finds the real collection below it.
+- Every operation checks all places first, puts encryption back where it is
+  missing, and throws `EncryptionConfigError` where it cannot. The check is
+  a hook marked as one of Mongoose's own, so `{ middleware: false }` does not
+  skip it. `Model.bulkWrite()` has hooks since Mongoose 8.2; before that the
+  function of the model is wrapped.
+
+#### Options
+Properties that cannot be redefined: nobody could take encryption away, but
+plugins that work today when registered second would fail; rejected. A check on
+the driver's collection: other models and direct access share it; rejected.
+
+#### Trade-offs
+`Model.collection` has no hooks, so a later replacement is noticed only by the
+next operation through the model. The mark for hooks is internal to Mongoose:
+without it, only the check under `{ middleware: false }` is lost.

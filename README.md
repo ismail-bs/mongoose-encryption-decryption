@@ -170,6 +170,7 @@ accountSchema.plugin(mongooseEncryptionDecryption, {
 - what `$merge` and `$out` write
 - change streams without [`decrypt: true`](#change-streams)
 - `Model.hydrate()`: pass it `Model.decryptFields(raw)`
+- another Mongoose plugin that replaces the collection of a finished model, until the next operation on the model puts encryption back ([details](docs/SECURITY-MODEL.md#other-mongoose-plugins))
 - objects with their own `toBSON()` passed to `Model.collection` (Mongoose documents are fine)
 
 `Model.decryptFields(doc)` decrypts a document you got one of these ways. Full list: [docs/QUERYING.md](docs/QUERYING.md).
@@ -552,7 +553,7 @@ All errors extend `EncryptionError` and carry a stable `code`. Messages never co
 
 | Error and `code` | When |
 | --- | --- |
-| `EncryptionConfigError` (`ERR_MED_CONFIG`) | Invalid options, at `schema.plugin()` time |
+| `EncryptionConfigError` (`ERR_MED_CONFIG`) | Invalid options, at `schema.plugin()` time; or encryption cannot work on this model, for example because another plugin has locked its collection |
 | `DecryptionError` (`ERR_MED_DECRYPT`) | Wrong key, tampered or damaged value |
 | `UnsupportedOperationError` (`ERR_MED_UNSUPPORTED`) | A query/update that cannot work on encrypted data |
 | `EncryptionError` (`ERR_MED_ENCRYPT`) | A value cannot be serialized |
