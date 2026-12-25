@@ -346,7 +346,8 @@ describe('encryptAllExcept edge cases', () => {
       await expect(write()).rejects.toThrow(UnsupportedOperationError);
     }
     const all = JSON.stringify(await driver(M).find().toArray());
-    expect(all).not.toContain('LEAK');
+    // With the quote: encrypted text could contain the four letters by chance.
+    expect(all).not.toContain('"LEAK');
     // Ordinary writes, including Mongoose's own fields, keep working.
     const loaded: any = await M.findById(doc._id);
     loaded.email = 'f@x';

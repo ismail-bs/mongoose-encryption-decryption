@@ -11,7 +11,7 @@ import {
   mongooseEncryptionDecryption,
   UnsupportedOperationError,
 } from '../src';
-import { connect, disconnect, driver, KEY_1, SEARCH_KEY, stored } from './database';
+import { connect, disconnect, driver, ENVELOPE, KEY_1, SEARCH_KEY, stored } from './database';
 import { random } from './random';
 
 type AnyModel = mongoose.Model<any> & EncryptionStatics;
@@ -142,11 +142,18 @@ test('every other pattern is refused with what is possible', async () => {
 test('uses the index, and stores nothing readable', async () => {
   const M = model({ prefix: 3, suffix: 4 });
   await M.init();
-  const { _id } = await M.create({ phone: '01712345678' });
+  // An _id with "017" in it: random ids and encrypted text can contain a short
+  // part of the number by chance, so the form of each value is checked instead.
+  const _id = new mongoose.Types.ObjectId('6b2e7d1bc43e828290178393');
+  await M.create({ _id, phone: '01712345678' });
   const raw = await stored(M, _id);
+  expect(Object.keys(raw).sort()).toEqual(['__v', '_id', 'phone', 'phone__bidx']);
+  expect(raw.phone).toMatch(ENVELOPE);
   expect(raw.phone__bidx).toHaveLength(3);
   expect(new Set(raw.phone__bidx).size).toBe(3);
-  expect(JSON.stringify(raw)).not.toMatch(/017|5678"/);
+  for (const hash of raw.phone__bidx) {
+    expect(hash).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  }
   const plan = await driver(M)
     .find({ phone__bidx: { $elemMatch: { $in: [raw.phone__bidx[1]] } } })
     .explain('queryPlanner');
