@@ -394,7 +394,7 @@ How it works:
 
 - **Writes** take the tenant from the document (`create`, `save`, `insertMany`) or from the filter (`updateOne({ tenantId: 'acme', … })`, `updateMany`).
 - **Updates that cannot write encrypted fields:** those without the tenant in the filter, and those with a collation (one that ignores case could match another tenant's documents). The package sends an exact collation itself, so a default collation of the collection cannot widen the match either.
-- **`document.updateOne()`** filters by `_id` only, so it cannot write encrypted fields here. Use `save()` or `Model.updateOne({ _id, tenantId }, …)`.
+- **`document.updateOne()`** filters by `_id` only before Mongoose 9, so it cannot write encrypted fields there. Use `save()` or `Model.updateOne({ _id, tenantId }, …)`.
 - **Moving a document to another tenant:** replace the document. An update cannot change the tenant field.
 - **`bulkSave()`** of loaded documents needs Mongoose 7.8 or later here (older versions build its filters without the tenant).
 - **Reads** use each result's tenant field, so a query can return several tenants. The tenant field is always returned, even when a projection leaves it out. A value copied into another tenant's document fails with `DecryptionError`.
@@ -686,6 +686,10 @@ Good to know before you start. Where something cannot work, the package throws a
 - compared by `$addToSet`: a subdocument with an encrypted field is always added, also when the array has an equal one
 - a `Map`, a whole subdocument (list the fields inside it, or use `Mixed`), or an array of arrays
 
+**A `Mixed` field that is encrypted as a whole**
+
+- can only be read or changed as a whole. For a part of it there is no error, but: `select('notes.title')` returns nothing, `select('-notes.secret')` still returns the secret, and `$unset: { 'notes.secret': 1 }` removes nothing. Set the whole field again instead.
+
 **Searchable fields**
 
 - reveal which documents share a value; do not use them for values with few possibilities (yes/no, a country)
@@ -695,6 +699,8 @@ Good to know before you start. Where something cannot work, the package throws a
 
 **Not encrypted or decrypted for you**
 
+- a schema for subdocuments that has the plugin when its parent schema does not: add the plugin to the parent, with paths such as `contacts.phone`. `create()` and `save()` refuse the wrong setup, but `updateOne()`, `findOneAndUpdate()`, `replaceOne()` and `insertMany()` with `lean` store **plain text without an error**
+- a schema made with Mongoose's `schema.pick()`: it does not copy plugins, so add this one again
 - change streams without `decrypt: true`, documents joined with `$lookup`, `$merge`/`$out`, and access around the model such as `connection.db.collection()`: no error here; use `Model.decryptFields()` / `encryptFields()`
 
 **Running it**

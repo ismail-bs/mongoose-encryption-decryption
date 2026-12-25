@@ -1075,6 +1075,54 @@ export function documentBinding(id: unknown): Buffer {
 }
 
 /**
+ * The bindings a numeric `_id` can have had when it was written: MongoDB
+ * returns a 64-bit integer or a double as a plain number (or as a Long, when
+ * it is too large), while {@link documentBinding} keeps the type. Empty for
+ * any other `_id`: text and numbers never stand for each other.
+ */
+export function numericBindings(id: unknown): Buffer[] {
+  const type = (id as any)?._bsontype;
+  const number =
+    typeof id === 'number' || typeof id === 'bigint'
+      ? id
+      : type === 'Long'
+        ? BigInt(String(id))
+        : type === 'Double' || type === 'Int32'
+          ? Number(id)
+          : undefined;
+  if (number === undefined) {
+    return [];
+  }
+  // { v: <number> } in BSON, as encodeValue() writes a Double or a Long.
+  const wrapped = (bsonType: number, write: (into: Buffer) => void): Buffer => {
+    const bytes = Buffer.from([16, 0, 0, 0, bsonType, 0x76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    write(bytes);
+    return tagged(TYPE_BSON, bytes);
+  };
+  const out: Buffer[] = [];
+  const double = Number(number);
+  // Only where the types hold the same number: a double cannot hold every
+  // 64-bit integer, and a rounded one can be the _id of another document.
+  if (typeof number === 'number' || (Number.isFinite(double) && BigInt(double) === number)) {
+    out.push(
+      encodeValue(double),
+      wrapped(0x01, (into) => into.writeDoubleLE(double, 7)),
+    );
+  }
+  // The driver returns 64-bit integers up to 2^53 (included) as numbers.
+  if (typeof number === 'bigint' || (Number.isInteger(number) && Math.abs(number) <= 2 ** 53)) {
+    const integer = BigInt(number);
+    if (BigInt.asIntN(64, integer) === integer) {
+      out.push(
+        encodeValue(integer),
+        wrapped(0x12, (into) => into.writeBigInt64LE(integer, 7)),
+      );
+    }
+  }
+  return out;
+}
+
+/**
  * Binary data reaches the plugin as a Buffer or as a BSON Binary (a UUID,
  * for one), depending on where it comes from: the bytes are what counts.
  */

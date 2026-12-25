@@ -32,7 +32,9 @@ not be encrypted before the update is sent. With `bindToDocument: true` the
 document `_id` (exactly as stored, with its BSON type, never cast) is part of the
 additional authenticated data, and the stored value gets its own prefix,
 `med2d.`, which is itself authenticated (renaming a bound value to look
-unbound fails). Then:
+unbound fails). Equal numbers count as one `_id`, whatever their type, as they
+do in MongoDB, which returns a 64-bit integer or a double as a plain number.
+Then:
 
 - a value copied into another document fails with `DecryptionError`;
 - writes of bound fields that do not name one `_id` throw

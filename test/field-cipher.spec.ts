@@ -55,7 +55,9 @@ describe('createFieldCipher without a schema', () => {
     const other = createFieldCipher({ fields: ['email'], keys: [{ id: 'k1', key: KEY_2 }] });
     const encrypted: any = cipher.encrypt({ email: 'a@x.com' });
     expect(() => other.decrypt(encrypted)).toThrow(DecryptionError);
-    const changed = { email: `${encrypted.email.slice(0, -2)}AA` };
+    // Now and then the text ends with AA already: always change it.
+    const end = encrypted.email.endsWith('AA') ? 'BB' : 'AA';
+    const changed = { email: `${encrypted.email.slice(0, -2)}${end}` };
     expect(() => cipher.decrypt(changed)).toThrow(DecryptionError);
   });
 

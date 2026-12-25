@@ -66,6 +66,7 @@ import {
 import {
   allFieldsExcept,
   compilePaths,
+  isDocument,
   isPlainObject,
   isPositional,
   fromMap,
@@ -528,7 +529,10 @@ export function checkDeclared(uses: DeclaredCheck[], value: any, prefix = ''): v
     return;
   }
   const data = fromMap(
-    value !== null && typeof value === 'object' && value.$__ && typeof value.toBSON === 'function'
+    value !== null &&
+      typeof value === 'object' &&
+      isDocument(value) &&
+      typeof value.toBSON === 'function'
       ? value.toBSON()
       : raw(value),
   );
@@ -581,7 +585,8 @@ function checkDeclaredUpdate(uses: DeclaredCheck[], update: any): void {
       throw undeclared(path);
     }
     if (kind === 'ancestor') {
-      const each = isPlainObject(value) && Array.isArray(value.$each) ? value.$each : [value];
+      value = fromMap(value);
+      const each = isRecord(value) && Array.isArray(value.$each) ? value.$each : [value];
       for (const item of each) {
         checkDeclared(uses, item, `${path}.`);
       }
@@ -1028,7 +1033,7 @@ function transformWrite(
   collation?: unknown,
 ): { filter: any; update: any; exactMatch: boolean } {
   // Maps are stored as documents: take them as objects before any check.
-  update = Array.isArray(update) ? update : plainUpdate(update);
+  update = plainUpdate(update);
   filter = fromMap(filter);
   let outFilter = filter;
   let outUpdate = update;
@@ -1125,6 +1130,7 @@ function reveal(model: any, doc: any, strict?: boolean, operation = 'read'): any
 }
 
 function prepareBulkOperation(model: any, op: any): any {
+  op = plainUpdate(op);
   if (!isRecord(op)) {
     return op;
   }
