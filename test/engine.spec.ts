@@ -239,11 +239,11 @@ describe('sorts and aggregation pipelines', () => {
       { $group: { _id: null } },
       { $match: { email: 'b' } },
     ];
-    const out = engine.transformPipeline(pipeline);
+    const out = engine.transformPipeline(pipeline).pipeline;
     expect(out[1].$match.email__bidx).toBeDefined();
     expect(out[3]).toBe(pipeline[3]);
-    expect(engine.transformPipeline('x')).toBe('x');
-    expect(engine.transformPipeline(['odd', { $match: { email: 'a' } }])[1]).toEqual({
+    expect(engine.transformPipeline('x').pipeline).toBe('x');
+    expect(engine.transformPipeline(['odd', { $match: { email: 'a' } }]).pipeline[1]).toEqual({
       $match: { email: 'a' },
     });
     expect(() => engine.transformPipeline([{ $sort: { email: 1 } }])).toThrow(

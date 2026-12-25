@@ -79,6 +79,7 @@ import {
   removeIndex,
   SearchableOptions,
 } from './paths';
+import { Content, PipelineOutput } from './pipeline';
 import { warnOnce, WarningCodes } from './warnings';
 
 /**
@@ -979,10 +980,21 @@ function installTenantHooks(schema: any): void {
     await loadFor(instancesFor(this.model), this.getFilter(), update);
   });
   schema.pre('aggregate', async function (this: any) {
-    const first = typeof this.pipeline === 'function' ? this.pipeline()[0] : undefined;
-    if (isRecord(first) && isRecord(first.$match)) {
-      await loadFor(instancesOf(this._model?.schema ?? schema), first.$match);
+    const pipeline = typeof this.pipeline === 'function' ? this.pipeline() : [];
+    // The tenant named first comes last: with a small cache of tenants, it is
+    // the one whose documents are most likely read.
+    await loadFor(instancesOf(this._model?.schema ?? schema), ...filtersOf(pipeline).reverse());
+  });
+}
+
+/** The filters of a pipeline: `$match`, `$geoNear`, also inside `$facet`. */
+function filtersOf(pipeline: any): unknown[] {
+  return (Array.isArray(pipeline) ? pipeline : []).flatMap((stage) => {
+    if (!isRecord(stage)) {
+      return [];
     }
+    const inner = isRecord(stage.$facet) ? Object.values(stage.$facet).flatMap(filtersOf) : [];
+    return [stage.$match, stage.$geoNear?.query, ...inner].filter(isRecord);
   });
 }
 
@@ -1233,6 +1245,86 @@ function facetNames(pipeline: any): string[] {
     }
   }
   return names;
+}
+
+/**
+ * What a path that is not encrypted holds, by the schema: a plain value, or
+ * something not known for objects and parts of them. `undefined`: not declared.
+ */
+function declaredContent(model: any, path: string): Content | undefined {
+  const { schema } = model;
+  const instance = schema?.path?.(path)?.instance;
+  if (instance !== undefined) {
+    return instance === 'Mixed' ? 'unknown' : 'plain';
+  }
+  const parents = path.split('.').map((_, index, parts) => parts.slice(0, index).join('.'));
+  return schema?.nested?.[path] || parents.some((parent) => parent && schema?.path?.(parent))
+    ? 'unknown'
+    : undefined;
+}
+
+/** The models of a connection that use a collection. */
+function modelsOf(connection: any, collection: string): any[] {
+  return Object.values(connection?.models ?? {}).filter(
+    (other: any) => other?.collection?.collectionName === collection,
+  );
+}
+
+/**
+ * Refuses a `$merge` or `$out` that would store plain text in an encrypted
+ * field. MongoDB runs these stages itself, so nothing can encrypt the values
+ * on the way. `outputs` has what each use of the plugin knows about the same
+ * stage; a field is fine if one of them knows it to be encrypted.
+ */
+function checkPipelineTarget(model: any, outputs: PipelineOutput[]): void {
+  const [output] = outputs;
+  const connection = model.db;
+  if (!output || (output.db !== undefined && output.db !== connection?.name)) {
+    return;
+  }
+  const own = model.collection?.collectionName === output.collection;
+  const pathsOf = (instances: Instance[]): string[] =>
+    instances.flatMap((instance) => instance.engine.paths.leaves.map((leaf) => leaf.path));
+  const targets = modelsOf(connection, output.collection).map((other) => ({
+    model: other,
+    encrypted: pathsOf(instancesOf(other.schema)),
+  }));
+  const mine = own ? pathsOf(instancesFor(model)) : [];
+  // Discriminators share a collection and can disagree on a field: the
+  // documents that arrive may be those that keep it plain.
+  const contested = (path: string): boolean =>
+    !mine.includes(path) &&
+    targets.some(
+      (target) =>
+        (target.model.baseModelName || target.model.discriminators) &&
+        !target.encrypted.includes(path) &&
+        declaredContent(target.model, path) !== undefined,
+    );
+  for (const path of new Set([...mine, ...targets.flatMap((target) => target.encrypted)])) {
+    const views = outputs.map((each) => each.content(path, own));
+    views[0].forEach((_, index) => {
+      const contents = views.map((view) => view[index]);
+      if (contents.includes('encrypted')) {
+        return;
+      }
+      if (contents.includes('plain') && !contested(path)) {
+        throw new UnsupportedOperationError(
+          `${output.operator} would store plain text in the encrypted field "${path}" of the collection ` +
+            `"${output.collection}": MongoDB writes the results itself, without encryption. Leave the ` +
+            'field out, or read the results and save them through the model.',
+        );
+      }
+      if (contents.includes('plain') || contents.includes('unknown')) {
+        warnOnce(
+          WarningCodes.PIPELINE,
+          `${output.operator} writes to the encrypted field "${path}" of the collection "${output.collection}", ` +
+            'and it is not known whether the value is encrypted. A plain value would be stored as it is.',
+          false,
+          `${output.operator} ${output.collection} ${path}`,
+        );
+      }
+    });
+  }
 }
 
 /** Whether the options of a read ask for stored (encrypted) results. */
@@ -1646,9 +1738,30 @@ function handlersFor(
     aggregate: {
       prepare: (args) => {
         let pipeline = args[0];
-        for (const instance of instancesFor(model)) {
-          pipeline = instance.engine.transformPipeline(pipeline);
+        const outputs: PipelineOutput[] = [];
+        const instances = instancesFor(model);
+        // One use of the plugin cannot follow the fields of another one, on
+        // this model or on another model of the same collection.
+        let uses: Instance[] | undefined;
+        const declared = (path: string) => {
+          uses ??= [
+            ...instances,
+            ...modelsOf(model.db, model.collection?.collectionName).flatMap((other) =>
+              instancesOf(other.schema),
+            ),
+          ];
+          return uses.some(({ engine }) => relate(engine.paths.root, path).kind !== 'none')
+            ? 'unknown'
+            : declaredContent(model, path);
+        };
+        for (const instance of instances) {
+          const result = instance.engine.transformPipeline(pipeline, declared);
+          pipeline = result.pipeline;
+          if (result.output) {
+            outputs.push(result.output);
+          }
         }
+        checkPipelineTarget(model, outputs);
         return args.length > 1
           ? [pipeline, withoutDecryptOption(args[1]).options, ...args.slice(2)]
           : [pipeline];
