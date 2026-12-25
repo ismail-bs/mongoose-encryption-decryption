@@ -1210,6 +1210,25 @@ function inCallerContext<F extends (...args: any[]) => any>(fn: F): F {
   return listening(DiagnosticChannels.DECRYPT) ? (AsyncResource.bind(fn) as F) : fn;
 }
 
+/**
+ * The outputs of the last `$facet` of a pipeline. It puts whole documents one
+ * level down, in a list per output (`{ docs: [...], count: [...] }`), so each
+ * is decrypted as a document of its own: with its own `_id` (bindToDocument),
+ * tenant and discriminator. mongoose-aggregate-paginate-v2 reads its pages so.
+ */
+function facetNames(pipeline: any): string[] {
+  let names: string[] = [];
+  for (const stage of Array.isArray(pipeline) ? pipeline : []) {
+    if (stage?.$facet) {
+      names = Object.keys(stage.$facet);
+    } else if (stage?.$replaceRoot || stage?.$replaceWith) {
+      // The results are documents again, and may have a field of that name.
+      names = [];
+    }
+  }
+  return names;
+}
+
 /** Whether the options of a read ask for stored (encrypted) results. */
 function skipsDecryption(options: any): boolean {
   return isRecord(options) && options.decrypt === false;
@@ -1631,14 +1650,27 @@ function handlersFor(
       cursor: true,
       // An aggregation can rename and reshape fields, so only values that
       // are still at their path and still encrypted are decrypted.
-      finish: (cursor, args) =>
-        skipsDecryption(args[1])
-          ? cursor
-          : decryptingCursor(
-              cursor,
-              inCallerContext((doc: any) => reveal(model, doc, false, 'aggregate')),
-              hasLegacyCursors(model),
-            ),
+      finish: (cursor, args) => {
+        if (skipsDecryption(args[1])) {
+          return cursor;
+        }
+        const facets = facetNames(args[0]);
+        return decryptingCursor(
+          cursor,
+          inCallerContext((doc: any) => {
+            // Before the result itself: an output can have the name of a field
+            // ("docs"), and its documents would be read as parts of that field.
+            for (const name of facets) {
+              // One object instead of a list after a later $unwind.
+              for (const inner of [doc?.[name]].flat()) {
+                reveal(model, inner, false, 'aggregate');
+              }
+            }
+            return reveal(model, doc, false, 'aggregate');
+          }),
+          hasLegacyCursors(model),
+        );
+      },
     },
     distinct: {
       prepare: refuseNoDecrypt((args) => {
