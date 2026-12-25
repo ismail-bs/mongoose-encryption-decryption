@@ -6,8 +6,8 @@
  * stored documents, for one use of the plugin on one schema. Synchronous and pure: it never changes
  * what it is given and returns copies where something changes.
  * Depends on: `crypto.ts` (KeyRing), `paths.ts` (compiled field tree),
- * `diagnostics.ts`, `errors.ts`. Used by: `plugin.ts` (the collection
- * proxy and statics) and `cipher.ts`.
+ * `pipeline.ts` (aggregation stages), `diagnostics.ts`, `errors.ts`. Used by:
+ * `plugin.ts` (the collection proxy and statics) and `cipher.ts`.
  *
  * Context: while one document is handled, the engine remembers its `_id`
  * (to bind values, `bindToDocument`) and its tenant (to pick the tenant's
@@ -41,6 +41,13 @@ import {
   Relation,
   walk,
 } from './paths';
+import {
+  checkProjectedPath,
+  Declared,
+  MatchContext,
+  PipelineResult,
+  rewritePipeline,
+} from './pipeline';
 
 /** An equality condition on a searchable field, found in a query filter. */
 export interface SearchEquality {
@@ -137,10 +144,6 @@ const FORBIDDEN_OPERATORS = new Set([
   '$pullAll',
 ]);
 const PIPELINE_WRITE_STAGES = ['$set', '$addFields', '$project', '$replaceRoot', '$replaceWith'];
-// Aggregation stages that keep every field at its path.
-const SHAPE_KEEPING_STAGES = new Set(['$limit', '$skip', '$sample', '$unwind', '$lookup']);
-// Stages that group documents by the value of an expression.
-const GROUPING_STAGES = new Set(['$group', '$bucket', '$bucketAuto', '$sortByCount']);
 
 function isOperatorObject(value: unknown): value is Record<string, any> {
   if (!isPlainObject(value)) {
@@ -229,6 +232,21 @@ function anchored(source: string): { kind: 'prefix' | 'suffix'; text: string } |
   };
 }
 
+/** Whether a condition asks only if there is a value, or of which type. */
+function looksAtFieldOnly(condition: unknown): boolean {
+  return (
+    isOperatorObject(condition) &&
+    Object.entries(condition).every(
+      ([operator, operand]) =>
+        operator === '$exists' ||
+        operator === '$type' ||
+        operator === '$size' ||
+        (operator === '$not' && looksAtFieldOnly(operand)) ||
+        ((operator === '$eq' || operator === '$ne') && (operand === null || operand === undefined)),
+    )
+  );
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -280,8 +298,8 @@ export class Engine {
   private binding: Buffer | undefined;
   /** The tenant of the values being handled (`tenantKeys`), if known. */
   private tenantName: string | undefined;
-  /** Arrays of values that an earlier `$unwind` stage split. */
-  private unwound: Leaf[] = [];
+  /** The `$match` stage being rewritten, if it is one. */
+  private stage: MatchContext | undefined;
 
   /**
    * @param keys - The key ring, or a function that returns the current one
@@ -1333,75 +1351,31 @@ export class Engine {
   }
 
   /**
-   * Returns the aggregation pipeline with the `$match` stages at its start
-   * rewritten like a query filter, and refuses a `$sort` by an encrypted
-   * field there. Stages after the first one that reshapes documents are
-   * left alone.
+   * Returns the aggregation pipeline with its `$match` stages rewritten like a
+   * query filter where the encrypted fields are still in place, and what it
+   * writes with `$merge` or `$out` (see `pipeline.ts`). `declared` tells
+   * what the schema says about a path.
    */
-  transformPipeline(pipeline: any): any {
-    if (!Array.isArray(pipeline)) {
-      return pipeline;
-    }
-    let out: any[] | undefined;
-    // Arrays of values split into one document per element: each still has the
-    // hashes of all elements, so a condition on them would match every one.
-    const unwound: Leaf[] = [];
-    for (let index = 0; index < pipeline.length; index++) {
-      const stage = fromMap(pipeline[index]);
-      if (!isRecord(stage)) {
-        break;
-      }
-      const name = Object.keys(stage)[0];
-      if (name === '$unwind') {
-        const path = isPlainObject(stage.$unwind) ? stage.$unwind.path : stage.$unwind;
-        const relation = relate(this.paths.root, String(path).replace(/^\$/, ''));
-        if (relation.kind === 'leaf' && relation.leaf.searchable) {
-          unwound.push(relation.leaf);
-        }
-      }
-      if (name === '$match') {
-        const rewritten = this.transformFilter(stage.$match, undefined, unwound);
-        if (rewritten !== stage.$match) {
-          out ??= [...pipeline];
-          out[index] = { ...stage, $match: rewritten };
-        }
-      } else if (name === '$sort') {
-        this.checkSort(stage.$sort);
-      } else if (!SHAPE_KEEPING_STAGES.has(name)) {
-        if (name === '$setWindowFields' && isRecord(stage.$setWindowFields)) {
-          const windows = stage.$setWindowFields;
-          const field = this.expressionField(windows.partitionBy, 0, true);
-          if (field) {
-            throw new UnsupportedOperationError(
-              `$setWindowFields cannot partition by the encrypted field "${field}": equal values are encrypted differently.`,
-            );
+  transformPipeline(pipeline: any, declared?: Declared): PipelineResult {
+    return rewritePipeline(
+      pipeline,
+      {
+        root: this.paths.root,
+        leaves: this.paths.leaves,
+        match: (filter, context) => this.transformFilter(filter, undefined, context),
+        sort: (sort) => this.checkSort(sort),
+        field: (expression) => this.expressionField(expression, 0, true),
+        // Tenants have no version 1 values; without keys nothing is known.
+        legacy: (text) => {
+          try {
+            return !this.tenant && this.ring.isLegacy(text);
+          } catch {
+            return false;
           }
-          if (windows.sortBy !== undefined) {
-            this.checkSort(windows.sortBy);
-          }
-        }
-        if (GROUPING_STAGES.has(name)) {
-          // Encrypted values differ even when the plain values are equal, so
-          // grouping by one gives a group per document: refuse, as for $sort.
-          const argument = stage[name];
-          const key =
-            name === '$sortByCount'
-              ? argument
-              : name === '$group'
-                ? argument?._id
-                : argument?.groupBy;
-          const field = this.expressionField(key, 0, true);
-          if (field) {
-            throw new UnsupportedOperationError(
-              `${name} cannot group by the encrypted field "${field}": equal values are encrypted ` +
-                'differently. Group by a readable field, or group after reading.',
-            );
-          }
-        }
-        break;
-      }
-    }
-    return out ?? pipeline;
+        },
+      },
+      declared,
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -1414,15 +1388,15 @@ export class Engine {
    * Equalities on searchable fields that every match must meet are added to
    * `found`.
    */
-  transformFilter(filter: any, found?: SearchEquality[], unwound: Leaf[] = []): any {
+  transformFilter(filter: any, found?: SearchEquality[], stage?: MatchContext): any {
     // With tenantKeys, the search hashes are the tenant's own: the filter
     // must name the tenant to query a searchable field.
     return this.inTenantOf(filter, () => {
-      this.unwound = unwound;
+      this.stage = stage;
       try {
         return this.filterNode(this.paths.root, filter, found);
       } finally {
-        this.unwound = [];
+        this.stage = undefined;
       }
     });
   }
@@ -1434,6 +1408,10 @@ export class Engine {
   transformProjection(projection: any, filter: any): any {
     let out: Record<string, any> | undefined;
     for (const [key, value] of Object.entries(projection)) {
+      const named = relate(this.paths.root, key);
+      if (named.kind === 'inside') {
+        checkProjectedPath(key, named.leaf);
+      }
       const elemMatch = isPlainObject(value) ? raw((value as any).$elemMatch) : undefined;
       const relation = isPlainObject(elemMatch) ? relate(this.paths.root, key) : undefined;
       if (relation?.kind === 'leaf') {
@@ -1478,6 +1456,10 @@ export class Engine {
         }
         continue;
       }
+      if (key === '$expr' && this.stage?.expression) {
+        this.stage.expression(condition);
+        continue;
+      }
       if (key === '$expr' || key === '$where' || key === '$jsonSchema') {
         this.checkExpression(key, condition);
         continue;
@@ -1489,9 +1471,14 @@ export class Engine {
       if (relation.kind === 'none') {
         continue;
       }
+      if (relation.kind !== 'ancestor' && this.stage?.replaced.has(relation.leaf)) {
+        continue;
+      }
       if (relation.kind === 'inside') {
+        // A warning can end up in a log: in a Mixed field, keys can be data.
+        const what = this.stage?.expression ? 'The condition' : `"${key}"`;
         throw new UnsupportedOperationError(
-          `"${key}" is inside the encrypted field "${relation.leaf.path}" and cannot be used in a query.`,
+          `${what} is inside the encrypted field "${relation.leaf.path}" and cannot be used in a query.`,
         );
       }
       if (relation.kind === 'ancestor') {
@@ -1639,7 +1626,7 @@ export class Engine {
             : `The encrypted field "${leaf.path}" cannot be queried with ${what}: encrypted values cannot be ` +
               'matched by pattern or range. Only equality works, on fields listed in "searchable".',
       );
-    if (this.unwound.includes(leaf)) {
+    if (this.stage?.unwound.includes(leaf)) {
       throw new UnsupportedOperationError(
         `$match cannot use the encrypted field "${leaf.path}" after $unwind has split it. Put the condition before $unwind.`,
       );
@@ -1663,6 +1650,16 @@ export class Engine {
     if (isNullish(condition)) {
       target[key] = condition;
       return;
+    }
+    if (this.stage?.expression && looksAtFieldOnly(condition)) {
+      target[key] = condition;
+      return;
+    }
+    if (leaf.searchable && this.stage?.unindexed.has(leaf)) {
+      throw new UnsupportedOperationError(
+        `the search hash of the encrypted field "${leaf.path}" is not in the documents any more. ` +
+          `Put the condition before the stage that drops it, or keep "${leaf.searchable.indexPath}" too.`,
+      );
     }
     if (condition instanceof RegExp && leaf.searchable) {
       target[indexKey] = this.partCondition(leaf, condition.source, condition.flags);

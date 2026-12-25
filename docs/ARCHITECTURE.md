@@ -18,7 +18,8 @@ flowchart LR
   end
   subgraph Plugin["mongoose-encryption-decryption"]
     P["plugin.ts\noptions, registry, proxy, statics"]
-    E["engine.ts\nrewrite documents, filters,\nupdates, pipelines, results"]
+    E["engine.ts\nrewrite documents, filters,\nupdates, results"]
+    PI["pipeline.ts\nfollow fields through\naggregation stages"]
     C["crypto.ts\nKeyRing: formats, keys,\nblind index, value codec"]
     PA["paths.ts\npath compiler (once per schema)"]
     K["keys.ts\nkey provider (load, refresh),\ntenant key provider (cache per tenant)"]
@@ -31,6 +32,7 @@ flowchart LR
   Code --> Hooks --> Coll
   Coll -. "replaced by" .-> P
   P --> E --> C
+  E --> PI --> PA
   P --> PA
   P --> K
   CI --> P
@@ -44,6 +46,7 @@ flowchart LR
 | `src/index.ts` | Public API surface only | all below (re-exports) |
 | `src/plugin.ts` | Validates options once at `schema.plugin()`; records each plugin use as a schema static (so it survives `clone()`, `add()`, discriminators); puts a proxy in front of the model's collection, and checks before every operation that it is still there ([ADR 0022](#adr-0022)); defines the statics | engine, crypto, paths, errors, warnings |
 | `src/engine.ts` | Pure rewriting of plain objects: encrypt a document, transform a filter / update / aggregation pipeline, decrypt results, plan re-encryption. Never mutates its input. Tracks the `_id` of the document in hand to bind values (`bindToDocument`), and its tenant (`tenantKeys`: the tenant field of the document, or an equality in the filter) to pick that tenant's key ring; gets the key ring through a function, so a key provider can replace it | crypto, paths, errors |
+| `src/pipeline.ts` | Follows the encrypted fields through the stages of an aggregation: where `$match` can be rewritten, where MongoDB would compute with encrypted text (warning), and what `$merge` / `$out` would write ([ADR 0023](#adr-0023)) | paths, crypto, errors, warnings |
 | `src/crypto.ts` | `KeyRing`: v2 envelope (AES-256-GCM), v1 format (read always; write in rollback-safe mode), passphrase derivation, blind index (HMAC-SHA-256), value encoding with types | Node `crypto`, Mongoose's BSON (lazy, optional) |
 | `src/paths.ts` | Compiles the field list against the schema into a path tree, once; validates paths; adds blind-index indexes to the schema; derives the field list of `encryptAllExcept` | errors |
 | `src/keys.ts` | Key providers: load key material at run time, keep the last good set, refresh on a timer, let every user check a new set first; fail closed. Tenant key providers: load each tenant's keys on demand into a bounded, optionally expiring cache (`tenantKeys`, [ADR 0014](#adr-0014)) | crypto, errors, warnings |
@@ -160,6 +163,7 @@ changed one is edited in place, with its date.
 - [ADR 0020: Searching by the start or end of a value](#adr-0020)
 - [ADR 0021: Decrypted change streams](#adr-0021)
 - [ADR 0022: Other plugins in front of the collection](#adr-0022)
+- [ADR 0023: Following fields through aggregation stages](#adr-0023)
 
 <a id="adr-0001"></a>
 
@@ -933,3 +937,47 @@ the driver's collection: other models and direct access share it; rejected.
 `Model.collection` has no hooks, so a later replacement is noticed only by the
 next operation through the model. The mark for hooks is internal to Mongoose:
 without it, only the check under `{ middleware: false }` is lost.
+
+<a id="adr-0023"></a>
+
+### ADR 0023: Following fields through aggregation stages
+
+Status: accepted (2.2.0). Date: 2026-12-25.
+
+#### Context
+Up to 2.1, only the stages before the first one that changes documents were
+looked at. A search after `$addFields` or inside `$facet` matched nothing,
+`$sum` of an encrypted field gave 0, and `$merge` could store plain text in an
+encrypted field, all without a sign.
+
+#### Decision
+- `pipeline.ts` keeps, for each encrypted field, what the documents hold after
+  every stage: the encrypted value, a plain value, nothing, or not known; and
+  whether the search hash is still next to it. `$match` is rewritten only for
+  fields that still have both.
+- Problems before the first stage that changes documents stay errors. After
+  it, they are warnings (`MED_AGG001`) in 2.x, because such pipelines run
+  today; they can become errors in the next major version.
+- `$merge` and `$out` are an error at once when a value is known to be plain:
+  what this stops would store readable values in an encrypted field, or replace
+  one by an object. When it is not known what a value is, that is a warning, not
+  an error. The pipeline of `whenMatched` is read by the schema of the target.
+- Missing keys and a failing `normalize` are warnings too after such a stage:
+  before, these searches ran without either.
+- Warnings name the encrypted field, never the path that was asked for (in a
+  `Mixed` field, its keys can be data). Those that can hold the name of an
+  operator stop after 100 cases, so that input cannot fill the memory; those
+  about `$merge` never stop.
+- A stage that is not known makes everything unknown: no rewriting after it.
+
+#### Options
+Rewriting expressions (`$eq: ['$email', v]` to a comparison of hashes):
+possible for equality only, and easy to get subtly wrong; rejected for now.
+Encrypting what `$merge` writes: MongoDB computes it, the client never sees
+it; not possible.
+
+#### Trade-offs
+More code for a part of MongoDB that keeps growing: a new stage is treated as
+unknown until it is added. A search after a stage now misses values that are
+still stored readable, like one at the start of a pipeline. Random pipelines are compared with the results of
+an ordinary collection in `test/pipeline.spec.ts`.

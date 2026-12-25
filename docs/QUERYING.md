@@ -38,7 +38,7 @@ conditions on the field to that hash.
 | `$type` | sees the stored type: an encrypted value is always a `'string'`, also for a number or a date |
 | `$in` / `$nin` mixing `null` and values | no — write `$or: [{ f: null }, { f: { $in: [...] } }]` |
 | inside `$and`, `$or`, `$nor` | yes |
-| `$match` stages of `aggregate` before the first stage that reshapes documents (only `$sort`, `$limit`, `$skip`, `$sample`, `$unwind`, `$lookup` may come first) | yes (`$match` rewritten) |
+| `$match` stages of `aggregate`, also inside `$facet`, and the `query` of `$geoNear` | yes, while the field is still in the documents ([details](#aggregations)) |
 | upsert with an equality on the field | yes (value and hash written on insert) |
 | ranges (`$gt`, `$lt`, …) | no — `UnsupportedOperationError` |
 | `$regex`, `/…/` | only the start or end of the value, if [turned on](#searching-by-the-start-or-end-of-a-value); else `UnsupportedOperationError` |
@@ -52,14 +52,14 @@ conditions on the field to that hash.
 | undeclared fields | cannot be searchable |
 | `$elemMatch` in a projection (`{ contacts: { $elemMatch: { phone: v } } }`) | yes, since 2.1.0, on searchable fields |
 | `$addToSet` of a subdocument with an encrypted field | always adds it: encrypted values are never equal |
-| `$match` after a reshaping stage, inside `$facet` / `$lookup` / `$unionWith`, and the filters of `$geoNear` (`query`) and `$graphLookup` (`restrictSearchWithMatch`) | not rewritten (no match) |
+| `$match` inside the pipeline of `$lookup` / `$unionWith`, and `restrictSearchWithMatch` of `$graphLookup` | not rewritten (no match) |
 | `$group` / `$bucket` / `$bucketAuto` / `$sortByCount` keyed by the field | no — refused (equal values encrypt differently) |
 | `arrayFilters` conditions on the field, `$push` with `$sort` by it | no — refused |
 
 Documents inside `$facet` are decrypted like other results, since 2.1.2. That
 includes the pages of `mongoose-aggregate-paginate-v2`; with an older version,
-pass it `useFacet: false`. Put a `$match` on an encrypted field before the
-`$facet`, not inside it.
+pass it `useFacet: false`. Since 2.2.0, a
+`$match` on a searchable field works inside `$facet` too.
 
 Documents joined by `$lookup` are not decrypted (they come from another
 collection path): decrypt them with `Model.decryptFields(...)`. A `normalize`
@@ -74,6 +74,75 @@ email: v }`, or inside `$and`); otherwise it throws
 `UnsupportedOperationError`. `Model.blindIndex(path, value, tenantId)` takes
 the tenant. The same holds for `distinct` on an encrypted field, and for
 updates that write encrypted fields.
+
+## Aggregations
+
+Since 2.2.0, the plugin follows encrypted fields from stage to stage.
+
+**A search works** while the stored value and its hash are still in the
+documents: after `$addFields`, `$set`, `$unset`, `$sort`, `$limit`, `$lookup`,
+`$setWindowFields`, a `$project` that leaves other fields out, a `$replaceRoot`
+back to the whole document, and inside `$facet`.
+
+```ts
+await User.aggregate([
+  { $addFields: { fullName: { $concat: ['$firstName', ' ', '$lastName'] } } },
+  { $match: { email: 'jane@example.com' } },
+]);
+```
+
+A `$project` that lists fields drops the hash. Put the `$match` before it, or
+list the hash too: `{ email: 1, email__bidx: 1 }`.
+
+**A warning (`MED_AGG001`)** tells you, once per case, that MongoDB only sees
+encrypted text and the result is wrong:
+
+| Pipeline | Without the warning you would get |
+| --- | --- |
+| `{ $group: { _id: '$team', total: { $sum: '$salary' } } }` | `0` |
+| `$avg`, `$min`, `$max`, `$concat`, `$toLower`, `$regexMatch`, comparisons and similar on the field | a wrong value |
+| `$sort`, `$group` or an impossible `$match` by the field after a stage that changes documents (before one, it is an error) | a random order, a group per document, no match |
+| `$lookup` with the field as `localField` | no joined documents |
+| `'$profile.city'` or `{ 'profile.city': 1 }` for an encrypted `profile` | nothing |
+
+Read the documents and compute in the application instead. Comparing with
+`null` is fine. Silence the warnings with `MED_NO_WARNINGS=MED_AGG001`.
+
+**Not followed, and without a warning**, as in 2.1. A search there matches only
+readable values:
+
+- a field reached through a variable (`$$this`, `$let`), or a copy of it under
+  another name
+- an array rebuilt with `$map`, `$sortArray` by an encrypted field, and
+  JavaScript in `$function`
+- a field with a default put under the document:
+  `{ $mergeObjects: [{ email: 'none' }, '$$ROOT'] }`
+- every stage after `$unionWith`, `$fill`, or a `$replaceRoot` to anything but
+  the document, a copy of it, or an object with named fields
+
+**`$merge` and `$out` are refused** (`UnsupportedOperationError`) when they
+would store plain text in an encrypted field, because MongoDB writes the
+results itself:
+
+```ts
+// Throws: "email" would be stored readable.
+await User.aggregate([{ $set: { email: '$name' } }, { $merge: 'users' }]);
+```
+
+So is setting a part of an encrypted field (`'profile.city'`): MongoDB would
+replace the whole value. Encrypted values that only pass through are allowed, and so is text you
+encrypted with `Model.encryptFields()`. If the plugin cannot tell what a value
+is (after `$unionWith`, from `$function` or `$map`, an object of another model),
+it warns.
+
+- Checked are aggregations of a model that uses the plugin, writing to its own
+  collection or to that of another model of the same connection.
+- Not noticed: a field that is in the source collection but not in the schema of
+  its model, when the target model encrypts a field of that name.
+- If several models use the collection, a field that another of them encrypts
+  gives a warning when it is copied.
+- The search hash is not updated: after writing an encrypted field this way, run
+  `reencryptAll()`.
 
 ## Fields inside arrays
 

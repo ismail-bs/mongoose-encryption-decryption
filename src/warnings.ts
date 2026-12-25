@@ -4,7 +4,7 @@
  * Responsibility: emit each warning code at most once per process through
  * `process.emitWarning`, so it shows up in the standard Node.js warning
  * channel and can be silenced with standard tools.
- * Depends on: nothing. Used by: `crypto.ts` and `plugin.ts`.
+ * Depends on: nothing. Used by: `crypto.ts`, `pipeline.ts` and `plugin.ts`.
  *
  * Why `process.emitWarning`: it never throws, it is filtered by
  * `--no-deprecation` / `--no-warnings` and by `process.noDeprecation`, and
@@ -27,9 +27,18 @@ export const WarningCodes = {
   IGNORED_OPTION: 'MED_CFG001',
   /** A key provider could not load its keys; the previous keys stay in use. */
   KEY_LOAD_FAILED: 'MED_KEY001',
+  /**
+   * An aggregation stage or a projection cannot give the right result with an
+   * encrypted field.
+   *
+   * @since 2.2.0
+   */
+  PIPELINE: 'MED_AGG001',
 } as const;
 
 const emitted = new Set<string>();
+/** How many warnings with a limit were emitted, by code. */
+const limited = new Map<string, number>();
 
 /**
  * Whether the user turned this package's warnings off with
@@ -58,16 +67,26 @@ function silenced(code: string): boolean {
  *   `--no-deprecation`) instead of a plain `Warning`.
  * @param detailKey - Distinguishes several warnings with one code, such as
  *   one per ignored field; defaults to the code.
+ * @param limit - Most warnings of this kind, where the detail can come from
+ *   input: the list and the output would grow with every request.
  */
 export function warnOnce(
   code: string,
   message: string,
   deprecation = false,
   detailKey: string = code,
+  limit?: number,
 ): void {
   const key = `${code}\n${detailKey}`;
   if (emitted.has(key) || silenced(code)) {
     return;
+  }
+  if (limit !== undefined) {
+    const count = limited.get(code) ?? 0;
+    if (count >= limit) {
+      return;
+    }
+    limited.set(code, count + 1);
   }
   emitted.add(key);
   try {
@@ -98,4 +117,5 @@ export function warn(code: string, message: string): void {
 /** Forgets which warnings were emitted. For tests only. */
 export function resetWarningsForTests(): void {
   emitted.clear();
+  limited.clear();
 }

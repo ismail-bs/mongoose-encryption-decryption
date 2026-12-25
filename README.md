@@ -111,7 +111,7 @@ patientSchema.plugin(mongooseEncryptionDecryption, {
 
 **Never encrypted:** `_id` (at every level), the version key, the discriminator key and the timestamps.
 
-**Keep readable** the fields you filter, sort, index or populate by. Using an encrypted one for that throws an error. One exception: a `$match` after a stage that reshapes documents is not checked and simply matches nothing.
+**Keep readable** the fields you filter, sort, index or populate by. Using an encrypted one for that throws an error. In an aggregation, after a stage that changes documents, it is a warning (`MED_AGG001`) instead, where the plugin can [follow the field](docs/QUERYING.md#aggregations).
 
 **Startup stops with an error for:**
 
@@ -167,7 +167,7 @@ accountSchema.plugin(mongooseEncryptionDecryption, {
 
 - access around the model: `connection.db.collection(…)`, `connection.collection(name)`, `connection.client.bulkWrite()`, the shell, other apps
 - documents joined by `$lookup`, and fields that a later aggregation stage renamed
-- what `$merge` and `$out` write
+- what `$merge` and `$out` write (they are [refused](docs/QUERYING.md#aggregations) where they are known to store plain text in an encrypted field)
 - change streams without [`decrypt: true`](#change-streams)
 - `Model.hydrate()`: pass it `Model.decryptFields(raw)`
 - another Mongoose plugin that replaces the collection of a finished model, until the next operation on the model puts encryption back ([details](docs/SECURITY-MODEL.md#other-mongoose-plugins))
@@ -207,7 +207,7 @@ await Customer.find({ email: { $in: ['a@example.com', 'b@example.com'] } });
 | a value in a list (2.1.0) | `{ tags: 'vip' }`, `$all` |
 | the start or end, if turned on (2.1.0) | `{ phone: /5678$/ }`, see [below](#search-by-the-start-or-end-of-a-value) |
 
-This also works inside `$and`, `$or` and `$nor`, and in `$match` stages at the start of an aggregation.
+This also works inside `$and`, `$or` and `$nor`, and in the `$match` stages of an aggregation, as long as the field is still in the documents ([details](docs/QUERYING.md#aggregations)).
 
 **Not possible:** ranges (`$gt`, `$lt`), sorting, and any other pattern.
 
@@ -559,7 +559,7 @@ All errors extend `EncryptionError` and carry a stable `code`. Messages never co
 | `EncryptionError` (`ERR_MED_ENCRYPT`) | A value cannot be serialized |
 | `KeysUnavailableError` (`ERR_MED_KEYS`) | A key provider has not loaded keys (yet), or a tenant's keys are not loaded or were deleted |
 
-Warnings (once per process, via `process.emitWarning`; silence with `MED_NO_WARNINGS=1` or a comma-separated list of codes): `MED_SEC001` new values use the 1.x format (also silenced by setting `writeFormat: 'v1'` explicitly), `MED_DEP001` the 1.x environment variables are in use, `MED_CFG001` a 1.x-tolerated option has no effect, `MED_KEY001` a key provider's initial or timed load failed (once per run of failures, unless `onError` is given; a failed `refresh()` rejects instead).
+Warnings (once per process, via `process.emitWarning`; silence with `MED_NO_WARNINGS=1` or a comma-separated list of codes): `MED_SEC001` new values use the 1.x format (also silenced by setting `writeFormat: 'v1'` explicitly), `MED_DEP001` the 1.x environment variables are in use, `MED_CFG001` a 1.x-tolerated option has no effect, `MED_KEY001` a key provider's initial or timed load failed (once per run of failures, unless `onError` is given; a failed `refresh()` rejects instead), `MED_AGG001` an aggregation or projection cannot give the right result with an encrypted field (once per case).
 
 ## Security
 
@@ -688,7 +688,7 @@ Good to know before you start. Where something cannot work, the package throws a
 
 **A `Mixed` field that is encrypted as a whole**
 
-- can only be read or changed as a whole. For a part of it there is no error, but: `select('notes.title')` returns nothing, `select('-notes.secret')` still returns the secret, and `$unset: { 'notes.secret': 1 }` removes nothing. Set the whole field again instead.
+- can only be read or changed as a whole. For a part of it there is no error, only a warning (`MED_AGG001`) for a projection: `select('notes.title')` returns nothing, `select('-notes.secret')` still returns the secret, and `$unset: { 'notes.secret': 1 }` removes nothing. Set the whole field again instead.
 
 **Searchable fields**
 
@@ -701,7 +701,7 @@ Good to know before you start. Where something cannot work, the package throws a
 
 - a schema for subdocuments that has the plugin when its parent schema does not: add the plugin to the parent, with paths such as `contacts.phone`. `create()` and `save()` refuse the wrong setup, but `updateOne()`, `findOneAndUpdate()`, `replaceOne()` and `insertMany()` with `lean` store **plain text without an error**
 - a schema made with Mongoose's `schema.pick()`: it does not copy plugins, so add this one again
-- change streams without `decrypt: true`, documents joined with `$lookup`, `$merge`/`$out`, and access around the model such as `connection.db.collection()`: no error here; use `Model.decryptFields()` / `encryptFields()`
+- change streams without `decrypt: true`, documents joined with `$lookup`, and access around the model such as `connection.db.collection()`: no error here; use `Model.decryptFields()` / `encryptFields()`
 
 **Running it**
 
