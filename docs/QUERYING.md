@@ -34,7 +34,8 @@ conditions on the field to that hash.
 | Query | Supported |
 | --- | --- |
 | `{ email: v }`, `$eq`, `$ne`, `$in`, `$nin` | yes |
-| `null`, `$exists`, `$type`, `$size` | yes |
+| `null`, `$exists`, `$size` | yes |
+| `$type` | sees the stored type: an encrypted value is always a `'string'`, also for a number or a date |
 | `$in` / `$nin` mixing `null` and values | no — write `$or: [{ f: null }, { f: { $in: [...] } }]` |
 | inside `$and`, `$or`, `$nor` | yes |
 | `$match` stages of `aggregate` before the first stage that reshapes documents (only `$sort`, `$limit`, `$skip`, `$sample`, `$unwind`, `$lookup` may come first) | yes (`$match` rewritten) |
@@ -54,6 +55,11 @@ conditions on the field to that hash.
 | `$match` after a reshaping stage, inside `$facet` / `$lookup` / `$unionWith`, and the filters of `$geoNear` (`query`) and `$graphLookup` (`restrictSearchWithMatch`) | not rewritten (no match) |
 | `$group` / `$bucket` / `$bucketAuto` / `$sortByCount` keyed by the field | no — refused (equal values encrypt differently) |
 | `arrayFilters` conditions on the field, `$push` with `$sort` by it | no — refused |
+
+Documents inside `$facet` are decrypted like other results, since 2.1.2. That
+includes the pages of `mongoose-aggregate-paginate-v2`; with an older version,
+pass it `useFacet: false`. Put a `$match` on an encrypted field before the
+`$facet`, not inside it.
 
 Documents joined by `$lookup` are not decrypted (they come from another
 collection path): decrypt them with `Model.decryptFields(...)`. A `normalize`
