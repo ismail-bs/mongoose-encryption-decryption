@@ -410,6 +410,12 @@ Opt-in `bindToDocument: true | 'require'`, default `false`.
   this let a copied value decrypt in a document whose `_id` has another
   type but casts to the victim's, so casting was removed (regression test in
   test/bind-to-document.spec.ts).
+- Numbers are the exception when reading: MongoDB returns a `BigInt` or
+  `Double` `_id` as a plain number, so the type it was written with is not
+  known. The other number types with exactly the same value are tried too
+  (`numericBindings`, since 2.1.3; before, such values could not be read).
+  No copied value gets through: equal numbers of any type are one `_id` to
+  MongoDB, so a collection cannot hold a second document with it.
 - A distinct prefix (not a flag inside the ciphertext): a reader knows which
   AAD to use before decrypting, and the prefix is authenticated, so a bound
   value renamed to `med2.` fails.

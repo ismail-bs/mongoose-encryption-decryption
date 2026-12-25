@@ -130,6 +130,11 @@ export function isUnknownPathError(error: unknown): boolean {
 // separators.
 const SEGMENT_PATTERN = /^[^.$\s\0][^.\s\0]*$/;
 
+/** An object's own property: a field can be named `toString` or `constructor`. */
+function own(object: Record<string, any>, key: string): any {
+  return Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
+}
+
 function describeType(type: any): string {
   return type?.instance ?? 'unknown';
 }
@@ -171,7 +176,7 @@ function resolve(schema: any, path: string): Resolved {
     let matched = false;
     for (let length = rest.length; length >= 1; length--) {
       const localPath = rest.slice(0, length).join('.');
-      const type = current.paths[localPath];
+      const type = own(current.paths, localPath);
       if (!type) {
         continue;
       }
@@ -323,7 +328,7 @@ export function compilePaths(
       inArray: resolved.throughArray,
     };
 
-    const searchOptions = searchable[path];
+    const searchOptions = own(searchable, path);
     if (searchOptions) {
       const prefix = lengths(path, 'prefix', searchOptions.prefix);
       const suffix = lengths(path, 'suffix', searchOptions.suffix);
@@ -417,12 +422,37 @@ export function compilePaths(
 }
 
 /**
+ * Whether a value is a Mongoose document. A key `$__` alone does not make it
+ * one: a parsed request body can hold that key, and data taken for a document
+ * is passed on as it is, so its fields would be stored as plain text. JSON
+ * cannot hold a function, so the check asks for one too.
+ */
+export function isDocument(value: any): boolean {
+  return value.$__ !== undefined && typeof value.toObject === 'function';
+}
+
+/**
+ * Whether an object is a BSON value such as an ObjectId. Those are instances
+ * of a class with `_bsontype` on its prototype. As a key of the object itself,
+ * or of a plain prototype (`Object.assign({}, body)` with a `__proto__` key in
+ * the body), it is data, for the same reason as `$__` in isDocument().
+ */
+function isBsonValue(value: any): boolean {
+  return (
+    value._bsontype !== undefined &&
+    typeof value.constructor === 'function' &&
+    value.constructor !== Object &&
+    !Object.keys(value).includes('_bsontype')
+  );
+}
+
+/**
  * Returns the plain object or array behind a Mongoose document or array, so
  * that it can be read and changed without Mongoose tracking the change.
  */
 export function raw(value: any): any {
   if (value !== null && typeof value === 'object') {
-    if (value.$__ !== undefined && value._doc !== undefined) {
+    if (isDocument(value) && value._doc !== undefined) {
       return value._doc;
     }
     if (Array.isArray(value)) {
@@ -457,8 +487,8 @@ export function isRecord(value: unknown): value is Record<string, any> {
     candidate instanceof Set ||
     candidate instanceof RegExp ||
     ArrayBuffer.isView(candidate) ||
-    candidate._bsontype !== undefined ||
-    candidate.$__ !== undefined
+    isBsonValue(candidate) ||
+    isDocument(candidate)
   );
 }
 
@@ -717,8 +747,11 @@ export function fromMap<T>(value: T): T {
   return (value instanceof Map ? Object.fromEntries(value) : value) as T;
 }
 
-/** {@link fromMap} on an update and on each operator's operand. */
+/** {@link fromMap} on an update (or each stage of one) and on each operator's operand. */
 export function plainUpdate(update: any): any {
+  if (Array.isArray(update)) {
+    return update.map(plainUpdate);
+  }
   const data = fromMap(update);
   if (!isRecord(data)) {
     return data;

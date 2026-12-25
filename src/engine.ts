@@ -14,13 +14,21 @@
  * key ring, `tenantKeys`). The tenant comes from the document's tenant
  * field, or from an equality in the filter of a query or update.
  */
-import { documentBinding, hideKeys, KeyRing, ValueForm, valueForm } from './crypto';
+import {
+  documentBinding,
+  hideKeys,
+  KeyRing,
+  numericBindings,
+  ValueForm,
+  valueForm,
+} from './crypto';
 import { noteDecryptError } from './diagnostics';
 import { DecryptionError, UnsupportedOperationError } from './errors';
 import {
   BLIND_INDEX_SUFFIX,
   CompiledPaths,
   fromMap,
+  isDocument,
   isPlainObject,
   isPositional,
   isRecord,
@@ -225,6 +233,19 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * A decrypted value with the type it had when its hash was made. MongoDB's
+ * BSON returns a Double as a plain number, which has another hash: searches
+ * (cast to Double by Mongoose) would no longer find a re-encrypted document.
+ */
+function asWritten(leaf: Leaf, value: unknown): unknown {
+  if (leaf.type?.instance !== 'Double') {
+    return value;
+  }
+  const cast = (item: unknown): unknown => (typeof item === 'number' ? leaf.type.cast(item) : item);
+  return Array.isArray(value) ? value.map(cast) : cast(value);
+}
+
 /** The first encrypted field below a node, if any. */
 function firstLeaf(node: PathNode): Leaf | undefined {
   for (const child of node.children.values()) {
@@ -398,15 +419,34 @@ export class Engine {
       return value;
     }
     try {
-      return this.ring.decrypt(
-        value,
-        strict,
-        path,
-        () => this.currentBinding(),
-        this.bind === 'require',
-      );
+      return this.open(value, strict, path, this.bind === 'require');
     } catch (error) {
       noteDecryptError(error, path, value);
+      throw error;
+    }
+  }
+
+  /**
+   * Decrypts one value of the current document. MongoDB returns a BigInt or
+   * Double `_id` as a plain number, so a value bound to it when it was written
+   * is tried with the other number types too. That does not weaken the
+   * binding: to MongoDB, equal numbers are the same `_id` whatever their type,
+   * so no other document of the collection can have it.
+   */
+  private open(value: unknown, strict: boolean, path: string, requireBound = false): unknown {
+    const ring = this.ring;
+    try {
+      return ring.decrypt(value, strict, path, () => this.currentBinding(), requireBound);
+    } catch (error) {
+      if (this.documentId !== NO_ID && ring.isBound(value)) {
+        for (const binding of numericBindings(this.documentId)) {
+          try {
+            return ring.decrypt(value, strict, path, () => binding, requireBound);
+          } catch {
+            // Not this type; the first error is the one to report.
+          }
+        }
+      }
       throw error;
     }
   }
@@ -535,7 +575,10 @@ export class Engine {
   private encryptPart(node: PathNode, value: any, setters: boolean): any {
     // A Mongoose document is taken as the driver would store it.
     let source =
-      value !== null && typeof value === 'object' && value.$__ && typeof value.toBSON === 'function'
+      value !== null &&
+      typeof value === 'object' &&
+      isDocument(value) &&
+      typeof value.toBSON === 'function'
         ? value.toBSON()
         : raw(value);
     if (source instanceof Map) {
@@ -841,12 +884,12 @@ export class Engine {
         out[operator] = argument;
       } else if (operator === '$rename') {
         for (const [from, to] of Object.entries(argument)) {
-          if (
-            relate(root, from).kind !== 'none' ||
-            (typeof to === 'string' && relate(root, to).kind !== 'none')
-          ) {
+          const field = [from, to].find(
+            (path) => typeof path === 'string' && relate(root, path).kind !== 'none',
+          );
+          if (field !== undefined) {
             throw new UnsupportedOperationError(
-              `$rename cannot be used with the encrypted field "${from}".`,
+              `$rename cannot be used with the encrypted field "${field}".`,
             );
           }
         }
@@ -938,10 +981,11 @@ export class Engine {
         `"${path}" is inside the encrypted field "${relation.leaf.path}". An encrypted field can only be replaced as a whole.`,
       );
     }
+    if (mode !== 'set') {
+      value = fromMap(value);
+    }
     const each =
-      mode !== 'set' && isPlainObject(value) && Array.isArray(value.$each)
-        ? value.$each
-        : undefined;
+      mode !== 'set' && isRecord(value) && Array.isArray(value.$each) ? value.$each : undefined;
     if (each && value.$sort !== undefined) {
       this.checkPushSort(relation, path, value.$sort);
     }
@@ -1213,18 +1257,18 @@ export class Engine {
   private checkPipeline(pipeline: any[]): void {
     const root = this.paths.root;
     for (const stage of pipeline) {
-      if (!isPlainObject(stage)) {
+      if (!isRecord(stage)) {
         continue;
       }
       for (const name of PIPELINE_WRITE_STAGES) {
-        const argument = stage[name];
+        const argument = raw(stage[name]);
         if (argument === undefined) {
           continue;
         }
         const touches =
           name === '$replaceRoot' || name === '$replaceWith'
             ? true
-            : isPlainObject(argument) &&
+            : isRecord(argument) &&
               Object.keys(argument).some((path) => relate(root, path).kind !== 'none');
         if (touches) {
           throw new UnsupportedOperationError(
@@ -1303,8 +1347,8 @@ export class Engine {
     // hashes of all elements, so a condition on them would match every one.
     const unwound: Leaf[] = [];
     for (let index = 0; index < pipeline.length; index++) {
-      const stage = pipeline[index];
-      if (!isPlainObject(stage)) {
+      const stage = fromMap(pipeline[index]);
+      if (!isRecord(stage)) {
         break;
       }
       const name = Object.keys(stage)[0];
@@ -1893,7 +1937,7 @@ export class Engine {
       }
       // Unbound values are read even with bindToDocument: 'require', since
       // binding them is what this is for.
-      const plain = this.ring.decrypt(value, false, leaf.path, () => this.currentBinding());
+      const plain = this.open(value, false, leaf.path);
       if (!this.ring.isCurrent(value, this.bind !== false)) {
         // Bound values stay bound (never weaker), and become bound with bind.
         const binding =
@@ -1928,7 +1972,7 @@ export class Engine {
         // would get the hash of its old value.
         const rehash = (plain: unknown): void => {
           const info = leaf.searchable;
-          const hash = info && this.storedHash(leaf, plain);
+          const hash = info && this.storedHash(leaf, asWritten(leaf, plain));
           if (info && hash !== undefined && !sameHash(value[info.indexKey], hash)) {
             set[prefix + info.indexKey] = hash;
             expected[path] ??= current;
@@ -1974,7 +2018,7 @@ export class Engine {
 
     // Plain values are left as they are: a run can be repeated or resumed.
     const reveal = (leaf: Leaf, value: unknown, path: string): void => {
-      const plain = this.ring.decrypt(value, false, leaf.path, () => this.currentBinding());
+      const plain = this.open(value, false, leaf.path);
       if (plain !== value) {
         set[path] = plain;
         expected[path] = value;

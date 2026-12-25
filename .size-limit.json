@@ -3,6 +3,6 @@
     "name": "CommonJS entry (minified + brotli, mongoose excluded)",
     "path": "dist/index.js",
     "ignore": ["mongoose", "crypto", "diagnostics_channel", "async_hooks"],
-    "limit": "28 kB"
+    "limit": "29 kB"
   }
 ]
