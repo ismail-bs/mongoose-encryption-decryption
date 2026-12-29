@@ -18,6 +18,10 @@ x-mongo: &mongo
     # node is primary.
     test:
       - CMD
+      # Not in /data/db (HOME of the image): the entrypoint runs chown there
+      # while it starts, and a file that disappears meanwhile stops it.
+      - env
+      - HOME=/tmp
       - mongosh
       - --quiet
       - --eval
