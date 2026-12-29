@@ -21,12 +21,19 @@ runs:
           echo "Pull failed (attempt ${attempt}); retrying in ${wait}s"
           sleep "$wait"
         done
-        docker run -d --name mongodb -p 27017:27017 --tmpfs /data/db --tmpfs /data/configdb \
-          "mongo:${MONGO_VERSION}" --replSet rs0 --bind_ip_all
-        for _ in $(seq 1 60); do
-          if docker exec mongodb mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; quit(db.hello().isWritablePrimary ? 0 : 1)" >/dev/null 2>&1; then
-            echo "MongoDB ${MONGO_VERSION} is primary"; exit 0
-          fi
-          sleep 2
+        # A server that is not primary after 2 minutes (seen once in CI) gets one
+        # replacement: a fresh container, not more waiting for the same one.
+        for start in 1 2; do
+          docker rm -f mongodb >/dev/null 2>&1 || true
+          docker run -d --name mongodb -p 27017:27017 --tmpfs /data/db --tmpfs /data/configdb \
+            "mongo:${MONGO_VERSION}" --replSet rs0 --bind_ip_all
+          for _ in $(seq 1 60); do
+            if docker exec mongodb mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; quit(db.hello().isWritablePrimary ? 0 : 1)" >/dev/null 2>&1; then
+              echo "MongoDB ${MONGO_VERSION} is primary"; exit 0
+            fi
+            sleep 2
+          done
+          echo "::warning::MongoDB ${MONGO_VERSION} was not primary after 2 minutes (start ${start})"
+          docker logs mongodb 2>&1 | tail -50
         done
-        docker logs mongodb | tail -50; exit 1
+        exit 1
