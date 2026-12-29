@@ -3,6 +3,8 @@
  * happened and never contain values or keys.
  */
 import { subscribe, unsubscribe } from 'diagnostics_channel';
+import { setFlagsFromString } from 'v8';
+import { runInNewContext } from 'vm';
 import mongoose, { Schema } from 'mongoose';
 import {
   createFieldCipher,
@@ -128,5 +130,26 @@ describe('diagnostics events', () => {
     expect(() =>
       cipher.decrypt({ a: 'med2.k1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }),
     ).toThrow();
+  });
+
+  // Node.js before 22.21 and 24.9 (nodejs/node#59910): an event without a
+  // subscriber, garbage collection, then a subscriber, and events were lost.
+  test('a subscriber added after garbage collection gets every event', async () => {
+    setFlagsFromString('--expose-gc');
+    const collectGarbage: () => void = runInNewContext('gc');
+    const cipher = createFieldCipher({ fields: ['a'], keys: KEYS });
+    const fail = () => {
+      expect(() => cipher.decrypt({ a: `med2.k9.${'A'.repeat(48)}` })).toThrow();
+    };
+    for (let round = 0; round < 20; round++) {
+      fail();
+      await new Promise((resolve) => setImmediate(resolve));
+      collectGarbage();
+      const events = await collect(DiagnosticChannels.DECRYPT_ERROR, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        fail();
+      });
+      expect(events).toHaveLength(1);
+    }
   });
 });
