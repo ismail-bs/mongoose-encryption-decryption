@@ -17,7 +17,7 @@
  * read. `_id`s are identifiers, not encrypted fields; if your `_id`s hold
  * personal data (an email as `_id`), treat these events as personal data.
  */
-import { channel } from 'diagnostics_channel';
+import { channel, type Channel } from 'diagnostics_channel';
 import type { ErrorCode } from './errors';
 
 /**
@@ -163,21 +163,42 @@ export interface DecryptAllEvent extends ReencryptEvent {
 }
 
 /**
+ * The channels, held for the life of the process. Node.js keeps only a weak
+ * reference to a channel nobody subscribes to. Before 22.21 and 24.9 (so on
+ * all of 18 and 20), collecting one can also remove the entry of a channel
+ * created later under the same name (nodejs/node#59910): a new subscriber then
+ * sits on a channel that nothing publishes to, and an audit log misses reads.
+ */
+const held = new Map<string, Channel>();
+
+function channelOf(name: string): Channel {
+  let found = held.get(name);
+  if (!found) {
+    found = channel(name);
+    held.set(name, found);
+  }
+  return found;
+}
+
+/**
  * Whether anyone listens on a channel. Checked before collecting what an
  * event needs, so that unused auditing costs nothing.
  */
 export function listening(name: string): boolean {
   try {
-    return channel(name).hasSubscribers;
+    return channelOf(name).hasSubscribers;
   } catch {
     return false;
   }
 }
 
+// Held from the start, before a subscriber can come and go.
+Object.values(DiagnosticChannels).forEach(listening);
+
 /** Publishes `message` if anyone listens; never throws into the caller. */
 export function publish(name: string, message: object): void {
   try {
-    const target = channel(name);
+    const target = channelOf(name);
     if (target.hasSubscribers) {
       target.publish(message);
     }

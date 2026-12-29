@@ -23,10 +23,13 @@ runs:
         done
         docker run -d --name mongodb -p 27017:27017 --tmpfs /data/db --tmpfs /data/configdb \
           "mongo:${MONGO_VERSION}" --replSet rs0 --bind_ip_all
+        # HOME: in this image it is /data/db, where mongosh would write its own
+        # files while the entrypoint is still running chown there. One of them
+        # disappearing at that moment stops the container (seen in CI).
         for _ in $(seq 1 60); do
-          if docker exec mongodb mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; quit(db.hello().isWritablePrimary ? 0 : 1)" >/dev/null 2>&1; then
+          if docker exec -e HOME=/tmp mongodb mongosh --quiet --eval "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) }; quit(db.hello().isWritablePrimary ? 0 : 1)" >/dev/null 2>&1; then
             echo "MongoDB ${MONGO_VERSION} is primary"; exit 0
           fi
           sleep 2
         done
-        docker logs mongodb | tail -50; exit 1
+        docker logs mongodb 2>&1 | tail -50; exit 1
